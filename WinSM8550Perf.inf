@@ -28,7 +28,7 @@ AddService = WinSM8550Perf, 0x00000002, WinSM8550Perf_Service
 [WinSM8550Perf_Service]
 DisplayName    = %DeviceDesc%
 ServiceType    = 1
-StartType      = 1
+StartType      = 3
 ErrorControl   = 1
 ServiceBinary  = %13%\WinSM8550Perf.sys
 
