@@ -51,8 +51,36 @@ typedef struct _PERF_EXT {
     ULONG          lut_khz[4][EPSS_MAX_LUT_ENTRIES];
     ULONG          best_non_turbo[4];
     volatile ULONG current_level[4];
+    volatile LONG  stopping;
+    PVOID          wdt_thread_obj;
     BOOLEAN        started;
 } PERF_EXT;
+
+static inline int64_t sm8550_wdt_smc(uint64_t fn, uint64_t a1, uint64_t a2) {
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     : : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+                         "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+    return (int64_t)x0;
+}
+
+/* Bounded test-mode WDT extender: pings SMC BR_WDT_PING (0x86000007) every 15s
+ * for up to 10 rounds (150s), giving 210s max boot window while guaranteeing a
+ * hardware reset to Fastboot if Windows hangs. Harmless no-op when WDT is off. */
+static VOID PerfWdtPingThread(PVOID Ctx) {
+    PERF_EXT *ext = (PERF_EXT *)Ctx;
+    for (uint32_t i = 0; i < 10U; i++) {
+        if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) break;
+        (void)sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+        LARGE_INTEGER iv;
+        iv.QuadPart = -150000000LL; /* 15s */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &iv);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
 
 static UNICODE_STRING g_DevName;
 static UNICODE_STRING g_SymLink;
@@ -181,6 +209,13 @@ static void sample_and_log(PERF_EXT *ext) {
 
 static void perf_cleanup_hw(PERF_EXT *ext) {
     ext->started = FALSE;
+    __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
+    if (ext->wdt_thread_obj) {
+        LARGE_INTEGER to; to.QuadPart = -20000000LL;
+        (void)KeWaitForSingleObject(ext->wdt_thread_obj, Executive, KernelMode, FALSE, &to);
+        ObDereferenceObject(ext->wdt_thread_obj);
+        ext->wdt_thread_obj = NULL;
+    }
     for (uint32_t i = 0; i < 4; i++) {
         if (ext->epss_va[i]) { MmUnmapIoSpace((PVOID)ext->epss_va[i], SM8550_SZ_EPSS_DOMAIN); ext->epss_va[i] = NULL; }
     }
@@ -231,6 +266,12 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, ext->best_non_turbo[d]);
                 }
                 ext->started = TRUE;
+                __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                HANDLE hWdt = NULL;
+                if (NT_SUCCESS(PsCreateSystemThread(&hWdt, 0x1FFFFFU, NULL, NULL, NULL, PerfWdtPingThread, ext))) {
+                    (void)ObReferenceObjectByHandle(hWdt, 0x1FFFFFU, NULL, KernelMode, &ext->wdt_thread_obj, NULL);
+                    ZwClose(hWdt);
+                }
                 sample_and_log(ext);
             }
         }
