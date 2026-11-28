@@ -52,6 +52,8 @@ typedef struct _PERF_EXT {
     ULONG          best_non_turbo[4];
     volatile ULONG current_level[4];
     volatile LONG  stopping;
+    volatile LONG  wdt_ping_rc;
+    volatile ULONG wdt_ping_cnt;
     PVOID          wdt_thread_obj;
     BOOLEAN        started;
 } PERF_EXT;
@@ -68,13 +70,15 @@ static inline int64_t sm8550_wdt_smc(uint64_t fn, uint64_t a1, uint64_t a2) {
 }
 
 /* Bounded test-mode WDT extender: pings SMC BR_WDT_PING (0x86000007) every 15s
- * for up to 10 rounds (150s), giving 210s max boot window while guaranteeing a
+ * for up to 12 rounds (180s), giving 240s max boot window while guaranteeing a
  * hardware reset to Fastboot if Windows hangs. Harmless no-op when WDT is off. */
 static VOID PerfWdtPingThread(PVOID Ctx) {
     PERF_EXT *ext = (PERF_EXT *)Ctx;
-    for (uint32_t i = 0; i < 10U; i++) {
+    for (uint32_t i = 0; i < 12U; i++) {
         if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) break;
-        (void)sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+        int64_t rc = sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+        ext->wdt_ping_rc = (LONG)rc;
+        ext->wdt_ping_cnt++;
         LARGE_INTEGER iv;
         iv.QuadPart = -150000000LL; /* 15s */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &iv);
@@ -180,7 +184,10 @@ static void sample_and_log(PERF_EXT *ext) {
     ext->thermal_zone = (peak >= 90000) ? 2U : ((peak >= 80000) ? 1U : 0U);
 
     klog_reset(&g_PerfLog);
-    klog_str(&g_PerfLog, "=== WinSM8550Perf v1.0.7.0 (EPSS DVFS + TSENS v2) ===\r\n");
+    klog_str(&g_PerfLog, "=== WinSM8550Perf v1.0.9.0 (EPSS DVFS + TSENS v2 + WDT Extender) ===\r\n");
+    klog_str(&g_PerfLog, "WDT_PING: rc="); klog_i32(&g_PerfLog, ext->wdt_ping_rc);
+    klog_str(&g_PerfLog, " cnt="); klog_u32(&g_PerfLog, ext->wdt_ping_cnt);
+    klog_nl(&g_PerfLog);
     klog_str(&g_PerfLog, "TSENS_MAX_MC: t0="); klog_i32(&g_PerfLog, t0);
     klog_str(&g_PerfLog, " t1="); klog_i32(&g_PerfLog, t1);
     klog_str(&g_PerfLog, " t2="); klog_i32(&g_PerfLog, t2);
@@ -267,6 +274,8 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                ext->wdt_ping_rc = (LONG)sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+                ext->wdt_ping_cnt = 1U;
                 HANDLE hWdt = NULL;
                 if (NT_SUCCESS(PsCreateSystemThread(&hWdt, 0x1FFFFFU, NULL, NULL, NULL, PerfWdtPingThread, ext))) {
                     (void)ObReferenceObjectByHandle(hWdt, 0x1FFFFFU, NULL, KernelMode, &ext->wdt_thread_obj, NULL);

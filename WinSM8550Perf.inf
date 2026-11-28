@@ -3,9 +3,15 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer=01/01/2024,1.0.8.0
+DriverVer=01/01/2024,1.0.9.0
 CatalogFile = WinSM8550Perf.cat
 PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %ManufacturerName%
+
+[SourceDisksFiles]
+WinSM8550Perf.sys = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
