@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer   = 11/28/2026,1.0.0.0
+DriverVer=01/01/2024,1.0.7.0
 CatalogFile = WinSM8550Perf.cat
 PnpLockdown = 1
 

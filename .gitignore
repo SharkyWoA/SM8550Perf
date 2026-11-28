@@ -1,1 +1,10 @@
 out/
+build_local/
+out_local/
+tools/build/
+*.obj
+*.lib
+*.sys
+*.cat
+*.cer
+*.exe
