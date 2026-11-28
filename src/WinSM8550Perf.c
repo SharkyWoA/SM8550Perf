@@ -69,18 +69,27 @@ static inline int64_t sm8550_wdt_smc(uint64_t fn, uint64_t a1, uint64_t a2) {
     return (int64_t)x0;
 }
 
-/* Bounded test-mode WDT extender: pings SMC BR_WDT_PING (0x86000007) every 15s
- * for up to 12 rounds (180s), giving 240s max boot window while guaranteeing a
- * hardware reset to Fastboot if Windows hangs. Harmless no-op when WDT is off. */
+/* Reload the 60s TZ hardware WDT using the exact 3-step sequence proven in
+ * ShengBootGuardDxe.c (DISABLE -> SET_TIME 60000ms -> ENABLE). */
+static inline int64_t sm8550_wdt_reload_60s(void) {
+    (void)sm8550_wdt_smc(0x86000005ULL, 2ULL, 0ULL);               /* BR_WDT_DISABLE */
+    int64_t rc = sm8550_wdt_smc(0x86000008ULL, 60000ULL, 60000ULL);/* BR_WDT_SET_TIME 60s */
+    (void)sm8550_wdt_smc(0x86000005ULL, 3ULL, 0ULL);               /* BR_WDT_ENABLE */
+    return rc;
+}
+
+/* Bounded test-mode WDT extender: reloads the 60s WDT every 20s for up to 9
+ * rounds (180s), giving a 240s max boot window while guaranteeing a hardware
+ * reset to Fastboot if Windows hangs. */
 static VOID PerfWdtPingThread(PVOID Ctx) {
     PERF_EXT *ext = (PERF_EXT *)Ctx;
-    for (uint32_t i = 0; i < 12U; i++) {
+    for (uint32_t i = 0; i < 9U; i++) {
         if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) break;
-        int64_t rc = sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+        int64_t rc = sm8550_wdt_reload_60s();
         ext->wdt_ping_rc = (LONG)rc;
         ext->wdt_ping_cnt++;
         LARGE_INTEGER iv;
-        iv.QuadPart = -150000000LL; /* 15s */
+        iv.QuadPart = -200000000LL; /* 20s */
         (void)KeDelayExecutionThread(KernelMode, FALSE, &iv);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -184,7 +193,7 @@ static void sample_and_log(PERF_EXT *ext) {
     ext->thermal_zone = (peak >= 90000) ? 2U : ((peak >= 80000) ? 1U : 0U);
 
     klog_reset(&g_PerfLog);
-    klog_str(&g_PerfLog, "=== WinSM8550Perf v1.0.9.0 (EPSS DVFS + TSENS v2 + WDT Extender) ===\r\n");
+    klog_str(&g_PerfLog, "=== WinSM8550Perf v1.0.10.0 (EPSS DVFS + TSENS v2 + 60s WDT Reload) ===\r\n");
     klog_str(&g_PerfLog, "WDT_PING: rc="); klog_i32(&g_PerfLog, ext->wdt_ping_rc);
     klog_str(&g_PerfLog, " cnt="); klog_u32(&g_PerfLog, ext->wdt_ping_cnt);
     klog_nl(&g_PerfLog);
@@ -274,7 +283,7 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
-                ext->wdt_ping_rc = (LONG)sm8550_wdt_smc(0x86000007ULL, 0ULL, 0ULL);
+                ext->wdt_ping_rc = (LONG)sm8550_wdt_reload_60s();
                 ext->wdt_ping_cnt = 1U;
                 HANDLE hWdt = NULL;
                 if (NT_SUCCESS(PsCreateSystemThread(&hWdt, 0x1FFFFFU, NULL, NULL, NULL, PerfWdtPingThread, ext))) {
