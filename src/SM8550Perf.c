@@ -256,13 +256,13 @@ static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
 
 static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
     ULONG z = prev_zone;
-    if (peak_mc >= 88000) {
+    if (peak_mc >= 82000) {
         z = 3U;
-    } else if (peak_mc >= 82000) {
-        if (z < 2U || peak_mc < 84000) z = 2U;
-    } else if (peak_mc >= 75000) {
-        if (z < 1U || peak_mc < 78000) z = 1U;
-    } else if (peak_mc < 71000) {
+    } else if (peak_mc >= 76000) {
+        if (z < 2U || peak_mc < 78000) z = 2U;
+    } else if (peak_mc >= 70000) {
+        if (z < 1U || peak_mc < 72000) z = 1U;
+    } else if (peak_mc < 66000) {
         z = 0U;
     } else if (z > 1U) {
         z = 1U;
@@ -272,10 +272,10 @@ static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
 
 static ULONG zone_to_pct(ULONG zone) {
     switch (zone) {
-        case 3U: return 35U;
-        case 2U: return 55U;
-        case 1U: return 75U;
-        default: return 100U;
+        case 3U: return 15U;
+        case 2U: return 35U;
+        case 1U: return 55U;
+        default: return 75U;
     }
 }
 
@@ -309,7 +309,7 @@ static void sample_and_log(PERF_EXT *ext) {
 static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PERF_EXT *ext = (PERF_EXT *)Context;
     LARGE_INTEGER interval;
-    interval.QuadPart = -20000000LL; /* 2 seconds relative */
+    interval.QuadPart = -10000000LL; /* 1 second relative */
     uint32_t ticks = 0;
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
@@ -338,7 +338,7 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
             apply_epss_pct(ext, eff_pct);
         }
         ticks++;
-        if (changed || (ticks % 30U) == 0U) {
+        if (changed || (ticks % 10U) == 0U) {
             sample_and_log(ext);
         }
     }
@@ -471,7 +471,7 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 discover_epss_luts(ext);
                 ext->user_ceiling_pct = 100U;
                 ext->thermal_zone = 0U;
-                apply_epss_pct(ext, 100U);
+                apply_epss_pct(ext, zone_to_pct(0U));
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
                 KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
