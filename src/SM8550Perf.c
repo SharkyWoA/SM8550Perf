@@ -144,7 +144,27 @@ typedef struct _PERF_EXT {
     ULONG          cluster_cool_st[4];   /* mainline step_wise cooling state (0..best_non_turbo) */
     SYS_PROC_PERF_INFO prev_perf[SM8550_MAX_CPUS];
     BOOLEAN        prev_perf_valid;
+    BOOLEAN        wdt_armed;
+    ULONG          wdt_pings;
 } PERF_EXT;
+
+/* Gunyah hypervisor hardware watchdog SMC ABI (matches UEFI-sheng BootResetCore.h) */
+#define GH_WDT_STATUS_SMC  0x86000006ULL
+#define GH_WDT_PING_SMC    0x86000007ULL
+
+static inline uint64_t gunyah_wdt_smc(uint64_t fn, uint64_t *out1) {
+    register uint64_t x0 __asm__("x0") = fn;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile ("smc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :
+        : "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+          "x12", "x13", "x14", "x15", "x16", "x17");
+    if (out1) *out1 = x1;
+    return x0;
+}
 
 static UNICODE_STRING g_DevName;
 static UNICODE_STRING g_SymLink;
@@ -467,6 +487,10 @@ static void sample_and_log(PERF_EXT *ext) {
         klog_u32(&g_PerfLog, ext->cluster_util[d]);
         klog_str(&g_PerfLog, "%)");
     }
+    if (ext->wdt_armed) {
+        klog_str(&g_PerfLog, " wdt=");
+        klog_u32(&g_PerfLog, ext->wdt_pings);
+    }
     klog_str(&g_PerfLog, "\r\n");
     klog_flush(&g_PerfLog, g_PerfLogPath);
 }
@@ -482,10 +506,15 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) {
             break;
         }
+        ticks++;
+        if (ext->wdt_armed && (ticks % 100U) == 0U) {
+            /* Pet Gunyah hardware watchdog every 10s when armed by test UEFI */
+            (void)gunyah_wdt_smc(GH_WDT_PING_SMC, NULL);
+            ext->wdt_pings++;
+        }
         if (!ext->started || __atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0) {
             continue;
         }
-        ticks++;
         ULONG prev_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
         if ((ticks % 5U) == 1U) { /* Sample per-cluster TSENS0/1/2 + mainline step_wise every 500 ms */
             LONG peak = update_cluster_stepwise_thermal(ext);
@@ -631,6 +660,15 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 ext->user_ceiling_pct = 100U;
                 ext->thermal_zone = 0U;
                 apply_epss_pct(ext, zone_to_pct(0U));
+                {
+                    uint64_t wdt_st = 0;
+                    uint64_t rc = gunyah_wdt_smc(GH_WDT_STATUS_SMC, &wdt_st);
+                    if (rc == 0ULL && (wdt_st & 1ULL) != 0ULL) {
+                        ext->wdt_armed = TRUE;
+                        (void)gunyah_wdt_smc(GH_WDT_PING_SMC, NULL);
+                        ext->wdt_pings = 1U;
+                    }
+                }
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
                 KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
