@@ -51,6 +51,25 @@
 #define IOCTL_PERF_SET_CEILING      0x80002004U
 #define IOCTL_PERF_GET_SLEEP_STATS  0x80002008U
 
+#define SYS_INFO_PROC_PERF          8U
+#define SM8550_MAX_CPUS             8U
+
+typedef struct _SYS_PROC_PERF_INFO {
+    int64_t  IdleTime;
+    int64_t  KernelTime; /* includes IdleTime on Windows NT */
+    int64_t  UserTime;
+    int64_t  DpcTime;
+    int64_t  InterruptTime;
+    uint32_t InterruptCount;
+    uint32_t Reserved0;
+} SYS_PROC_PERF_INFO;
+
+__declspec(dllimport) NTSTATUS NTAPI ZwQuerySystemInformation(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
 typedef struct _PERF_STATUS_OUT {
     LONG  max_temp_mc;
     ULONG thermal_zone;
@@ -119,6 +138,9 @@ typedef struct _PERF_EXT {
     PVOID          thermal_thread;
     volatile ULONG user_ceiling_pct;
     volatile ULONG applied_pct;
+    ULONG          cluster_util[4]; /* L3, Silver(0-2), Gold(3-6), Prime(7) */
+    SYS_PROC_PERF_INFO prev_perf[SM8550_MAX_CPUS];
+    BOOLEAN        prev_perf_valid;
 } PERF_EXT;
 
 static UNICODE_STRING g_DevName;
@@ -255,14 +277,19 @@ static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
 }
 
 static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
+    /* Aligned with mainline sm8550.dtsi TSENS0/1/2 thermal zones for fanless tablet chassis:
+     *   Z0 (<75C): 100% full boost | Z1 (75..83C): 80% | Z2 (84..90C): 60%
+     *   Z3 (91..96C): 35%          | Z4 (>=97C): 15% emergency protection */
     ULONG z = prev_zone;
-    if (peak_mc >= 82000) {
-        z = 3U;
-    } else if (peak_mc >= 76000) {
-        if (z < 2U || peak_mc < 78000) z = 2U;
-    } else if (peak_mc >= 70000) {
-        if (z < 1U || peak_mc < 72000) z = 1U;
-    } else if (peak_mc < 66000) {
+    if (peak_mc >= 97000) {
+        z = 4U;
+    } else if (peak_mc >= 91000) {
+        if (z < 3U || peak_mc < 93000) z = 3U;
+    } else if (peak_mc >= 84000) {
+        if (z < 2U || peak_mc < 86000) z = 2U;
+    } else if (peak_mc >= 75000) {
+        if (z < 1U || peak_mc < 79000) z = 1U;
+    } else if (peak_mc < 71000) {
         z = 0U;
     } else if (z > 1U) {
         z = 1U;
@@ -272,10 +299,87 @@ static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
 
 static ULONG zone_to_pct(ULONG zone) {
     switch (zone) {
-        case 3U: return 15U;
-        case 2U: return 35U;
-        case 1U: return 55U;
-        default: return 75U;
+        case 4U: return 15U;
+        case 3U: return 35U;
+        case 2U: return 60U;
+        case 1U: return 80U;
+        default: return 100U;
+    }
+}
+
+/* Sample real per-CPU utilization (Windows NT SystemProcessorPerformanceInformation)
+ * and run mainline Linux schedutil (+25% capacity headroom, instant ramp-up, smooth decay)
+ * independently across SM8550 EPSS domains: L3(0), Silver(0..2), Gold/Gold+(3..6), Prime(7). */
+static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
+    SYS_PROC_PERF_INFO cur[SM8550_MAX_CPUS];
+    ULONG ret_len = 0;
+    NTSTATUS st = ZwQuerySystemInformation(SYS_INFO_PROC_PERF, cur, sizeof(cur), &ret_len);
+    if (st < 0 || ret_len < sizeof(SYS_PROC_PERF_INFO)) {
+        apply_epss_pct(ext, ceiling_pct);
+        return;
+    }
+    ULONG ncpu = ret_len / sizeof(SYS_PROC_PERF_INFO);
+    if (ncpu > SM8550_MAX_CPUS) ncpu = SM8550_MAX_CPUS;
+
+    if (!ext->prev_perf_valid) {
+        for (ULONG c = 0; c < ncpu; c++) ext->prev_perf[c] = cur[c];
+        ext->prev_perf_valid = TRUE;
+        apply_epss_pct(ext, ceiling_pct);
+        return;
+    }
+
+    ULONG cpu_u[SM8550_MAX_CPUS];
+    for (ULONG c = 0; c < SM8550_MAX_CPUS; c++) cpu_u[c] = 0U;
+    for (ULONG c = 0; c < ncpu; c++) {
+        int64_t d_idle = cur[c].IdleTime - ext->prev_perf[c].IdleTime;
+        int64_t d_tot  = (cur[c].KernelTime - ext->prev_perf[c].KernelTime) +
+                         (cur[c].UserTime   - ext->prev_perf[c].UserTime);
+        ext->prev_perf[c] = cur[c];
+        if (d_tot > 0) {
+            int64_t d_busy = (d_tot > d_idle) ? (d_tot - d_idle) : 0;
+            ULONG pct = (ULONG)(((uint64_t)d_busy * 100ULL) / (uint64_t)d_tot);
+            cpu_u[c] = (pct > 100U) ? 100U : pct;
+        }
+    }
+
+    /* Aggregate per SM8550 EPSS cluster (mainline sm8550.dtsi):
+     *   D1 Silver = max(cpu 0..2), D2 Gold/Gold+ = max(cpu 3..6), D3 Prime = cpu 7, D0 L3 = max(D1..D3) */
+    ULONG u1 = cpu_u[0];
+    if (cpu_u[1] > u1) u1 = cpu_u[1];
+    if (cpu_u[2] > u1) u1 = cpu_u[2];
+    ULONG u2 = cpu_u[3];
+    for (ULONG c = 4; c <= 6; c++) if (cpu_u[c] > u2) u2 = cpu_u[c];
+    ULONG u3 = cpu_u[7];
+    ULONG u0 = u1;
+    if (u2 > u0) u0 = u2;
+    if (u3 > u0) u0 = u3;
+
+    ext->cluster_util[0] = u0;
+    ext->cluster_util[1] = u1;
+    ext->cluster_util[2] = u2;
+    ext->cluster_util[3] = u3;
+    ext->applied_pct = ceiling_pct;
+
+    for (uint32_t d = 0; d < 4U; d++) {
+        if (ext->lut_count[d] == 0U) continue;
+        ULONG max_idx = (ext->best_non_turbo[d] * ceiling_pct) / 100U;
+        ULONG head_u  = (ext->cluster_util[d] * 125U) / 100U; /* Linux schedutil 1.25x margin */
+        if (head_u > 100U) head_u = 100U;
+        ULONG target_idx = (ext->best_non_turbo[d] * head_u) / 100U;
+        if (target_idx > max_idx) target_idx = max_idx;
+
+        ULONG cur_idx = ext->current_level[d];
+        ULONG next_idx = target_idx;
+        if (target_idx < cur_idx) {
+            /* Smooth decay (step down halfway per 100ms tick to avoid frequency jitter) */
+            ULONG diff = cur_idx - target_idx;
+            ULONG step = (diff + 1U) / 2U;
+            next_idx = (cur_idx > step) ? (cur_idx - step) : 0U;
+            if (next_idx < target_idx) next_idx = target_idx;
+        }
+        if (next_idx != cur_idx) {
+            vote_epss_level(ext, d, next_idx);
+        }
     }
 }
 
@@ -300,7 +404,9 @@ static void sample_and_log(PERF_EXT *ext) {
         klog_u32(&g_PerfLog, d);
         klog_str(&g_PerfLog, "=");
         klog_u32(&g_PerfLog, ext->lut_count[d] ? (ext->lut_khz[d][ext->current_level[d]] / 1000U) : 0U);
-        klog_str(&g_PerfLog, "MHz");
+        klog_str(&g_PerfLog, "MHz(");
+        klog_u32(&g_PerfLog, ext->cluster_util[d]);
+        klog_str(&g_PerfLog, "%)");
     }
     klog_str(&g_PerfLog, "\r\n");
     klog_flush(&g_PerfLog, g_PerfLogPath);
@@ -309,7 +415,7 @@ static void sample_and_log(PERF_EXT *ext) {
 static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PERF_EXT *ext = (PERF_EXT *)Context;
     LARGE_INTEGER interval;
-    interval.QuadPart = -10000000LL; /* 1 second relative */
+    interval.QuadPart = -1000000LL; /* 100 ms schedutil + thermal polling tick */
     uint32_t ticks = 0;
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
@@ -320,25 +426,26 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         if (!ext->started || __atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0) {
             continue;
         }
-        LONG peak = 20000;
-        for (uint32_t t = 0; t < 3U; t++) {
-            LONG v = read_tsens_max_mc(ext->tsens_va[t]);
-            if (v > peak) peak = v;
-        }
-        ext->max_temp_mc = peak;
+        ticks++;
         ULONG prev_zone = ext->thermal_zone;
-        ULONG zone = compute_thermal_zone(prev_zone, peak);
-        ext->thermal_zone = zone;
+        ULONG zone = prev_zone;
+        if ((ticks % 5U) == 1U) { /* Sample TSENS0/1/2 every 500 ms */
+            LONG peak = 20000;
+            for (uint32_t t = 0; t < 3U; t++) {
+                LONG v = read_tsens_max_mc(ext->tsens_va[t]);
+                if (v > peak) peak = v;
+            }
+            ext->max_temp_mc = peak;
+            zone = compute_thermal_zone(prev_zone, peak);
+            ext->thermal_zone = zone;
+        }
 
         ULONG z_pct = zone_to_pct(zone);
-        ULONG u_pct = ext->user_ceiling_pct;
+        ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
         ULONG eff_pct = (z_pct < u_pct) ? z_pct : u_pct;
-        BOOLEAN changed = (zone != prev_zone) || (eff_pct != ext->applied_pct);
-        if (eff_pct != ext->applied_pct) {
-            apply_epss_pct(ext, eff_pct);
-        }
-        ticks++;
-        if (changed || (ticks % 10U) == 0U) {
+        update_schedutil_epss(ext, eff_pct);
+
+        if ((zone != prev_zone) || (ticks % 100U) == 0U) { /* Log on zone change or every 10s */
             sample_and_log(ext);
         }
     }
