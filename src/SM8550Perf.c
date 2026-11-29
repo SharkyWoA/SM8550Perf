@@ -1,14 +1,17 @@
 /*
- * WinSM8550Perf.c - Qualcomm SM8550 (Kailua) EPSS CPU DVFS & Read-Only TSENS v2
- * Thermal Monitor for Xiaomi Pad 6S Pro (sheng, Windows 11 ARM64).
+ * SM8550Perf.c - Qualcomm SM8550 (Kailua) EPSS CPU DVFS, TSENS v2 Thermal Monitor,
+ * and S0ix / Modern Standby Deep Sleep Hardware Coordinator for Xiaomi Pad 6S Pro (sheng).
  *
- * Strictly matches verified mainline Linux (qcom-cpufreq-hw.c, osm-l3.c, tsens-v2.c)
- * and UniXNU-sheng (CpuFreqProbe.cpp, ThermalProbe.h):
- *   - EPSS L3:    0x17D90000 (enable=0x00, LUT=0x100, vote=0x90)
- *   - EPSS D0..2: 0x17D91000 (3x A510), 0x17D92000 (4x A715/A710), 0x17D93000 (1x X3)
- *   - TSENS0..2:  0x0C271000, 0x0C272000, 0x0C273000 (read-only status @ 0xA0+4*n)
- *   - Proper WDM IRP_MJ_POWER (PoStartNextPowerIrp + PoCallDriver) for Modern Standby S0ix
- *   - Write-through diagnostics to C:\Users\Public\winsheng_perf.log
+ * Strictly matches verified mainline Linux (qcom-cpufreq-hw.c, tsens-v2.c, qcom_stats.c,
+ * qcom-pdc.c, rpmh-rsc.c):
+ *   - EPSS L3/Clusters: 0x17D90000..0x17D93000 (enable=0x00, LUT=0x100, vote=0x90/0x320)
+ *   - TSENS0..2:        0x0C271000..0x0C273000 (read-only status @ 0xA0+4*n)
+ *   - RPMh Sleep Stats: 0x0C3F0000 (+0x48 = aosd, +0x68 = cxsd, +0x88 = ddr; 32B records)
+ *   - PDC v3.2:         0x0B220000 (IRQ_CFG @ 0x0110 + 4*n, bit3=IRQ_ENABLE, bit5=GPIO_STS)
+ *   - APPS RSC DRV2:    0x17A20000 (tcs-offset=0xD00, DRV_SOLVER_CONFIG @ 0x04)
+ *   - Modern Standby:   PoRegisterPowerSettingCallback(GUID_LOW_POWER_EPOCH) drops EPSS
+ *                       floors during S0ix DRIPS, audits PDC wake sources, and logs
+ *                       before/after AOSD/CXSD/DDR counters + elapsed sleep duration.
  */
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
@@ -29,8 +32,24 @@
 #define TSENS_SENSOR_VALID_BIT      (1U << 21)
 #define TSENS_TEMP_MASK             0x00000FFFU
 
+#define PA_RPMH_STATS               0x0C3F0000ULL
+#define SZ_RPMH_STATS               0x0400U
+#define RPMH_STATS_OFF              0x0048U /* aosd (0x48), cxsd (0x68), ddr (0x88) */
+#define RPMH_RECORD_STRIDE          0x0020U /* struct sleep_stats = 32 bytes */
+
+#define PA_PDC_DRV2                 0x0B220000ULL
+#define SZ_PDC_DRV2                 0x2000U
+#define PDC_VERSION_REG             0x1000U
+#define PDC_IRQ_CFG_BASE            0x0110U
+#define PDC_NUM_AUDIT_PINS          143U
+
+#define PA_APPS_RSC_DRV2            0x17A20000ULL
+#define SZ_APPS_RSC_DRV2            0x3000U
+#define RSC_DRV_SOLVER_CONFIG       0x0004U
+
 #define IOCTL_PERF_GET_STATUS       0x80002000U
 #define IOCTL_PERF_SET_CEILING      0x80002004U
+#define IOCTL_PERF_GET_SLEEP_STATS  0x80002008U
 
 typedef struct _PERF_STATUS_OUT {
     LONG  max_temp_mc;
@@ -40,32 +59,115 @@ typedef struct _PERF_STATUS_OUT {
     ULONG current_freq_khz[4];
 } PERF_STATUS_OUT;
 
+typedef struct _SLEEP_STAT_REC {
+    uint32_t stat_type;
+    uint32_t count;
+    uint64_t last_entered;
+    uint64_t last_exited;
+    uint64_t accumulated;
+} SLEEP_STAT_REC;
+
+typedef struct _PERF_SLEEP_OUT {
+    uint32_t aosd_count;
+    uint32_t cxsd_count;
+    uint32_t ddr_count;
+    uint64_t aosd_accum;
+    uint64_t cxsd_accum;
+    uint64_t ddr_accum;
+    uint32_t standby_entries;
+    uint32_t standby_exits;
+    uint32_t last_standby_ms;
+    uint32_t in_standby;
+    uint32_t pdc_version;
+    uint32_t pdc_enabled_count;
+    uint32_t pdc_pin1_cfg;
+    uint32_t rsc_solver_cfg;
+} PERF_SLEEP_OUT;
+
+/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
+static const uint8_t kGuidLowPowerEpoch[16] = {
+    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
+    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+};
+
 typedef struct _PERF_EXT {
     PDEVICE_OBJECT lower_dev;
     PDEVICE_OBJECT pdo;
     volatile void *epss_va[4];   /* L3, Silver, Gold, Prime */
     volatile void *tsens_va[3];  /* TSENS0, TSENS1, TSENS2 */
+    volatile void *stats_va;     /* 0x0C3F0000 RPMh sleep stats */
+    volatile void *pdc_va;       /* 0x0B220000 PDC v3.2 */
+    volatile void *rsc_va;       /* 0x17A20000 apps_rsc DRV2 */
+    PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback handle */
     volatile LONG  max_temp_mc;
     volatile ULONG thermal_zone;
     ULONG          lut_count[4];
     ULONG          lut_khz[4][EPSS_MAX_LUT_ENTRIES];
     ULONG          best_non_turbo[4];
     volatile ULONG current_level[4];
+    volatile ULONG standby_entries;
+    volatile ULONG standby_exits;
+    volatile ULONG last_standby_ms;
+    volatile LONG  in_standby;
+    LONGLONG       standby_enter_qpc;
+    uint32_t       enter_aosd;
+    uint32_t       enter_cxsd;
+    uint32_t       enter_ddr;
     volatile LONG  stopping;
     BOOLEAN        started;
 } PERF_EXT;
 
-static void sample_and_log(PERF_EXT *ext);
-
 static UNICODE_STRING g_DevName;
 static UNICODE_STRING g_SymLink;
 static WINSHENG_KLOG  g_PerfLog;
-static const WCHAR    g_PerfLogPath[] = L"\\??\\C:\\Users\\Public\\winsheng_perf.log";
-
-static const uint32_t g_DomainCpus[4] = { 1U, 3U, 4U, 1U };
+static WINSHENG_KLOG  g_SleepLog;
+static const WCHAR    g_PerfLogPath[]  = L"\\??\\C:\\Users\\Public\\sm8550_perf.log";
+static const WCHAR    g_SleepLogPath[] = L"\\??\\C:\\Users\\Public\\sm8550_sleep.log";
+static const uint32_t g_DomainCpus[4]  = { 1U, 3U, 4U, 1U };
 
 static inline ULONG epss_lut_khz(uint32_t row) {
     return (row >> 30) ? (EPSS_XO_KHZ * (row & 0xFFU)) : EPSS_GPLL_HALF_KHZ;
+}
+
+static void read_rpmh_rec(volatile void *base, uint32_t idx, SLEEP_STAT_REC *out) {
+    for (size_t i = 0; i < sizeof(*out); i++) ((uint8_t *)out)[i] = 0;
+    if (!base) return;
+    uint32_t off = RPMH_STATS_OFF + idx * RPMH_RECORD_STRIDE;
+    out->stat_type = mmio_read32(base, off + 0x00U);
+    out->count     = mmio_read32(base, off + 0x04U);
+    uint64_t lo, hi;
+    lo = mmio_read32(base, off + 0x08U); hi = mmio_read32(base, off + 0x0CU);
+    out->last_entered = lo | (hi << 32);
+    lo = mmio_read32(base, off + 0x10U); hi = mmio_read32(base, off + 0x14U);
+    out->last_exited = lo | (hi << 32);
+    lo = mmio_read32(base, off + 0x18U); hi = mmio_read32(base, off + 0x1CU);
+    out->accumulated = lo | (hi << 32);
+}
+
+static void fill_sleep_out(PERF_EXT *ext, PERF_SLEEP_OUT *o) {
+    for (size_t i = 0; i < sizeof(*o); i++) ((uint8_t *)o)[i] = 0;
+    SLEEP_STAT_REC r[3];
+    for (uint32_t i = 0; i < 3U; i++) read_rpmh_rec(ext->stats_va, i, &r[i]);
+    o->aosd_count = r[0].count; o->aosd_accum = r[0].accumulated;
+    o->cxsd_count = r[1].count; o->cxsd_accum = r[1].accumulated;
+    o->ddr_count  = r[2].count; o->ddr_accum  = r[2].accumulated;
+    o->standby_entries = ext->standby_entries;
+    o->standby_exits   = ext->standby_exits;
+    o->last_standby_ms = ext->last_standby_ms;
+    o->in_standby      = (uint32_t)__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE);
+    if (ext->pdc_va) {
+        o->pdc_version  = mmio_read32(ext->pdc_va, PDC_VERSION_REG);
+        o->pdc_pin1_cfg = mmio_read32(ext->pdc_va, PDC_IRQ_CFG_BASE + 4U * 1U);
+        uint32_t en_cnt = 0;
+        for (uint32_t p = 0; p < PDC_NUM_AUDIT_PINS; p++) {
+            uint32_t cfg = mmio_read32(ext->pdc_va, PDC_IRQ_CFG_BASE + 4U * p);
+            if (cfg & (1U << 3)) en_cnt++;
+        }
+        o->pdc_enabled_count = en_cnt;
+    }
+    if (ext->rsc_va) {
+        o->rsc_solver_cfg = mmio_read32(ext->rsc_va, RSC_DRV_SOLVER_CONFIG);
+    }
 }
 
 static void discover_epss_luts(PERF_EXT *ext) {
@@ -75,9 +177,7 @@ static void discover_epss_luts(PERF_EXT *ext) {
         ext->best_non_turbo[d] = 0;
         if (!base) continue;
         if ((mmio_read32(base, EPSS_REG_ENABLE) & 1U) == 0U) continue;
-        ULONG prev_khz = 0;
-        ULONG best_idx = 0;
-        ULONG best_khz = 0;
+        ULONG prev_khz = 0, best_idx = 0, best_khz = 0;
         for (uint32_t i = 0; i < EPSS_MAX_LUT_ENTRIES; i++) {
             uint32_t row = mmio_read32(base, EPSS_REG_LUT_BASE + i * EPSS_REG_LUT_ROW_SIZE);
             ULONG khz = epss_lut_khz(row);
@@ -85,7 +185,7 @@ static void discover_epss_luts(PERF_EXT *ext) {
             ext->lut_khz[d][i] = khz;
             ext->lut_count[d] = i + 1U;
             prev_khz = khz;
-            if (d > 0 && (((row >> 16) & 7U) == 1U)) continue; /* turbo row */
+            if (d > 0 && (((row >> 16) & 7U) == 1U)) continue;
             if (khz >= best_khz) { best_khz = khz; best_idx = i; }
         }
         ext->best_non_turbo[d] = best_idx;
@@ -126,65 +226,105 @@ static LONG read_tsens_max_mc(volatile void *base) {
 }
 
 static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
-    volatile void *base = ext->epss_va[domain];
-    ULONG count = ext->lut_count[domain];
-    if (!base || count == 0U) return;
-    if ((mmio_read32(base, EPSS_REG_ENABLE) & 1U) == 0U) return;
-    if (idx >= count) idx = count - 1U;
+    if (domain >= 4U || !ext->epss_va[domain] || ext->lut_count[domain] == 0U) return;
+    if (idx >= ext->lut_count[domain]) idx = ext->lut_count[domain] - 1U;
     if (domain == 0U) {
-        mmio_write32(base, EPSS_REG_L3_VOTE, idx);
+        mmio_write32(ext->epss_va[0], EPSS_REG_L3_VOTE, idx);
     } else {
-        mmio_write32(base, EPSS_REG_PERF_STATE, idx);
-        if (mmio_read32(base, EPSS_REG_DCVS_CTRL) & 1U) {
-            for (uint32_t c = 1U; c < g_DomainCpus[domain]; c++) {
-                mmio_write32(base, EPSS_REG_PERF_STATE + c * 4U, idx);
-            }
+        uint32_t ncpu = g_DomainCpus[domain];
+        for (uint32_t c = 0; c < ncpu; c++) {
+            mmio_write32(ext->epss_va[domain], EPSS_REG_PERF_STATE + c * 4U, idx);
         }
     }
     ext->current_level[domain] = idx;
 }
 
 static void sample_and_log(PERF_EXT *ext) {
-    LONG t0 = read_tsens_max_mc(ext->tsens_va[0]);
-    LONG t1 = read_tsens_max_mc(ext->tsens_va[1]);
-    LONG t2 = read_tsens_max_mc(ext->tsens_va[2]);
-    LONG peak = t0;
-    if (t1 > peak) peak = t1;
-    if (t2 > peak) peak = t2;
-    ext->max_temp_mc = peak;
-    ext->thermal_zone = (peak >= 90000) ? 2U : ((peak >= 80000) ? 1U : 0U);
-
-    klog_reset(&g_PerfLog);
-    klog_str(&g_PerfLog, "=== WinSM8550Perf v1.0.12.0 (Production EPSS DVFS + Read-Only TSENS v2) ===\r\n");
-    klog_str(&g_PerfLog, "TSENS_MAX_MC: t0="); klog_i32(&g_PerfLog, t0);
-    klog_str(&g_PerfLog, " t1="); klog_i32(&g_PerfLog, t1);
-    klog_str(&g_PerfLog, " t2="); klog_i32(&g_PerfLog, t2);
-    klog_str(&g_PerfLog, " peak="); klog_i32(&g_PerfLog, peak);
-    klog_str(&g_PerfLog, " zone="); klog_u32(&g_PerfLog, ext->thermal_zone);
-    klog_nl(&g_PerfLog);
-
-    static const char *const names[4] = { "L3", "D0_Silver", "D1_Gold", "D2_Prime" };
-    for (uint32_t d = 0; d < 4U; d++) {
-        ULONG en = ext->epss_va[d] ? (mmio_read32(ext->epss_va[d], EPSS_REG_ENABLE) & 1U) : 0U;
-        ULONG cur_mhz = 0U;
-        if (ext->epss_va[d] && d > 0U && en) {
-            cur_mhz = ((mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU) * EPSS_XO_KHZ) / 1000U;
-        }
-        ULONG voted_mhz = (ext->lut_count[d] > 0U) ? (ext->lut_khz[d][ext->current_level[d]] / 1000U) : 0U;
-        klog_str(&g_PerfLog, "EPSS "); klog_str(&g_PerfLog, names[d]);
-        klog_str(&g_PerfLog, ": en="); klog_u32(&g_PerfLog, en);
-        klog_str(&g_PerfLog, " luts="); klog_u32(&g_PerfLog, ext->lut_count[d]);
-        klog_str(&g_PerfLog, " vote_idx="); klog_u32(&g_PerfLog, ext->current_level[d]);
-        klog_str(&g_PerfLog, " vote_mhz="); klog_u32(&g_PerfLog, voted_mhz);
-        klog_str(&g_PerfLog, " state_mhz="); klog_u32(&g_PerfLog, cur_mhz);
-        klog_nl(&g_PerfLog);
+    LONG peak = 20000;
+    for (uint32_t t = 0; t < 3U; t++) {
+        LONG v = read_tsens_max_mc(ext->tsens_va[t]);
+        if (v > peak) peak = v;
     }
+    ext->max_temp_mc = peak;
+    ULONG zone = (peak >= 90000) ? 3U : (peak >= 80000) ? 2U : (peak >= 70000) ? 1U : 0U;
+    ext->thermal_zone = zone;
+
+    klog_str(&g_PerfLog, "[SM8550Perf] Tmax=");
+    klog_u32(&g_PerfLog, (uint32_t)(peak / 1000));
+    klog_str(&g_PerfLog, "C zone=");
+    klog_u32(&g_PerfLog, zone);
+    for (uint32_t d = 0; d < 4U; d++) {
+        klog_str(&g_PerfLog, " D");
+        klog_u32(&g_PerfLog, d);
+        klog_str(&g_PerfLog, "=");
+        klog_u32(&g_PerfLog, ext->lut_count[d] ? (ext->lut_khz[d][ext->current_level[d]] / 1000U) : 0U);
+        klog_str(&g_PerfLog, "MHz");
+    }
+    klog_str(&g_PerfLog, "\r\n");
     klog_flush(&g_PerfLog, g_PerfLogPath);
 }
 
+static void log_sleep_snapshot(PERF_EXT *ext, const char *tag) {
+    PERF_SLEEP_OUT o;
+    fill_sleep_out(ext, &o);
+    klog_str(&g_SleepLog, "[S0ix] ");
+    klog_str(&g_SleepLog, tag);
+    klog_str(&g_SleepLog, " aosd="); klog_u32(&g_SleepLog, o.aosd_count);
+    klog_str(&g_SleepLog, " cxsd="); klog_u32(&g_SleepLog, o.cxsd_count);
+    klog_str(&g_SleepLog, " ddr=");  klog_u32(&g_SleepLog, o.ddr_count);
+    klog_str(&g_SleepLog, " pdc_en="); klog_u32(&g_SleepLog, o.pdc_enabled_count);
+    klog_str(&g_SleepLog, " pin1="); klog_hex32(&g_SleepLog, o.pdc_pin1_cfg);
+    klog_str(&g_SleepLog, " rsc="); klog_hex32(&g_SleepLog, o.rsc_solver_cfg);
+    klog_str(&g_SleepLog, " last_ms="); klog_u32(&g_SleepLog, o.last_standby_ms);
+    klog_str(&g_SleepLog, "\r\n");
+    klog_flush(&g_SleepLog, g_SleepLogPath);
+}
+
+static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    PERF_EXT *ext = (PERF_EXT *)Context;
+    if (!ext || !ext->started || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG entering = *(const ULONG *)Value;
+    LARGE_INTEGER freq;
+    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
+    if (entering) {
+        if (__atomic_exchange_n(&ext->in_standby, 1, __ATOMIC_ACQ_REL) == 0) {
+            ext->standby_entries++;
+            ext->standby_enter_qpc = now.QuadPart;
+            PERF_SLEEP_OUT snap;
+            fill_sleep_out(ext, &snap);
+            ext->enter_aosd = snap.aosd_count;
+            ext->enter_cxsd = snap.cxsd_count;
+            ext->enter_ddr  = snap.ddr_count;
+            /* Drop EPSS floors to minimum (level 0) during Modern Standby */
+            for (uint32_t d = 0; d < 4U; d++) {
+                if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
+            }
+            log_sleep_snapshot(ext, "ENTER");
+        }
+    } else {
+        if (__atomic_exchange_n(&ext->in_standby, 0, __ATOMIC_ACQ_REL) != 0) {
+            ext->standby_exits++;
+            if (freq.QuadPart > 0 && now.QuadPart >= ext->standby_enter_qpc) {
+                ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
+            }
+            /* Restore EPSS non-turbo performance levels on wake */
+            for (uint32_t d = 0; d < 4U; d++) {
+                if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, ext->best_non_turbo[d]);
+            }
+            log_sleep_snapshot(ext, "EXIT");
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 static void perf_cleanup_hw(PERF_EXT *ext) {
-    ext->started = FALSE;
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
+    ext->started = FALSE;
+    if (ext->lpe_reg) { PoUnregisterPowerSettingCallback(ext->lpe_reg); ext->lpe_reg = NULL; }
+    if (ext->rsc_va)   { MmUnmapIoSpace((PVOID)ext->rsc_va, SZ_APPS_RSC_DRV2); ext->rsc_va = NULL; }
+    if (ext->pdc_va)   { MmUnmapIoSpace((PVOID)ext->pdc_va, SZ_PDC_DRV2); ext->pdc_va = NULL; }
+    if (ext->stats_va) { MmUnmapIoSpace((PVOID)ext->stats_va, SZ_RPMH_STATS); ext->stats_va = NULL; }
     for (uint32_t i = 0; i < 4; i++) {
         if (ext->epss_va[i]) { MmUnmapIoSpace((PVOID)ext->epss_va[i], SM8550_SZ_EPSS_DOMAIN); ext->epss_va[i] = NULL; }
     }
@@ -230,13 +370,24 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     PHYSICAL_ADDRESS pa; pa.QuadPart = (LONGLONG)tsens_pa[i];
                     ext->tsens_va[i] = MmMapIoSpace(pa, SM8550_SZ_TSENS_TM, MmNonCached);
                 }
+                {
+                    PHYSICAL_ADDRESS pa;
+                    pa.QuadPart = (LONGLONG)PA_RPMH_STATS;
+                    ext->stats_va = MmMapIoSpace(pa, SZ_RPMH_STATS, MmNonCached);
+                    pa.QuadPart = (LONGLONG)PA_PDC_DRV2;
+                    ext->pdc_va = MmMapIoSpace(pa, SZ_PDC_DRV2, MmNonCached);
+                    pa.QuadPart = (LONGLONG)PA_APPS_RSC_DRV2;
+                    ext->rsc_va = MmMapIoSpace(pa, SZ_APPS_RSC_DRV2, MmNonCached);
+                }
                 discover_epss_luts(ext);
                 for (uint32_t d = 0; d < 4U; d++) {
                     if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, ext->best_non_turbo[d]);
                 }
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, LowPowerEpochCb, ext, &ext->lpe_reg);
                 sample_and_log(ext);
+                log_sleep_snapshot(ext, "BOOT");
             }
         }
         Irp->IoStatus.Status = st;
@@ -285,6 +436,10 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
                 o->current_freq_khz[d] = ext->lut_count[d] ? ext->lut_khz[d][ext->current_level[d]] : 0U;
             }
             info = sizeof(PERF_STATUS_OUT);
+        } else if (code == IOCTL_PERF_GET_SLEEP_STATS && out_len >= sizeof(PERF_SLEEP_OUT) && Irp->AssociatedIrp.SystemBuffer) {
+            PERF_SLEEP_OUT *o = (PERF_SLEEP_OUT *)Irp->AssociatedIrp.SystemBuffer;
+            fill_sleep_out(ext, o);
+            info = sizeof(PERF_SLEEP_OUT);
         } else if (code == IOCTL_PERF_SET_CEILING && in_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
             ULONG pct = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
             if (pct > 100U) pct = 100U;
@@ -309,8 +464,8 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
 
 static NTSTATUS PerfAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT PhysicalDeviceObject) {
     PDEVICE_OBJECT fdo = NULL;
-    RtlInitUnicodeString(&g_DevName, L"\\Device\\WinSM8550Perf");
-    RtlInitUnicodeString(&g_SymLink, L"\\DosDevices\\WinSM8550Perf");
+    RtlInitUnicodeString(&g_DevName, L"\\Device\\SM8550Perf");
+    RtlInitUnicodeString(&g_SymLink, L"\\DosDevices\\SM8550Perf");
     NTSTATUS st = IoCreateDevice(DriverObject, sizeof(PERF_EXT), &g_DevName, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &fdo);
     if (!NT_SUCCESS(st)) return st;
     PERF_EXT *ext = (PERF_EXT *)fdo->DeviceExtension;
