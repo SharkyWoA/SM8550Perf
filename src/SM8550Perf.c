@@ -115,6 +115,10 @@ typedef struct _PERF_EXT {
     uint32_t       enter_ddr;
     volatile LONG  stopping;
     BOOLEAN        started;
+    KEVENT         stop_ev;
+    PVOID          thermal_thread;
+    volatile ULONG user_ceiling_pct;
+    volatile ULONG applied_pct;
 } PERF_EXT;
 
 static UNICODE_STRING g_DevName;
@@ -239,6 +243,42 @@ static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
     ext->current_level[domain] = idx;
 }
 
+static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
+    if (pct > 100U) pct = 100U;
+    for (uint32_t d = 0; d < 4U; d++) {
+        if (ext->lut_count[d] > 0U) {
+            ULONG idx = (ext->best_non_turbo[d] * pct) / 100U;
+            vote_epss_level(ext, d, idx);
+        }
+    }
+    ext->applied_pct = pct;
+}
+
+static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
+    ULONG z = prev_zone;
+    if (peak_mc >= 88000) {
+        z = 3U;
+    } else if (peak_mc >= 82000) {
+        if (z < 2U || peak_mc < 84000) z = 2U;
+    } else if (peak_mc >= 75000) {
+        if (z < 1U || peak_mc < 78000) z = 1U;
+    } else if (peak_mc < 71000) {
+        z = 0U;
+    } else if (z > 1U) {
+        z = 1U;
+    }
+    return z;
+}
+
+static ULONG zone_to_pct(ULONG zone) {
+    switch (zone) {
+        case 3U: return 35U;
+        case 2U: return 55U;
+        case 1U: return 75U;
+        default: return 100U;
+    }
+}
+
 static void sample_and_log(PERF_EXT *ext) {
     LONG peak = 20000;
     for (uint32_t t = 0; t < 3U; t++) {
@@ -246,13 +286,15 @@ static void sample_and_log(PERF_EXT *ext) {
         if (v > peak) peak = v;
     }
     ext->max_temp_mc = peak;
-    ULONG zone = (peak >= 90000) ? 3U : (peak >= 80000) ? 2U : (peak >= 70000) ? 1U : 0U;
+    ULONG zone = compute_thermal_zone(ext->thermal_zone, peak);
     ext->thermal_zone = zone;
 
     klog_str(&g_PerfLog, "[SM8550Perf] Tmax=");
     klog_u32(&g_PerfLog, (uint32_t)(peak / 1000));
     klog_str(&g_PerfLog, "C zone=");
     klog_u32(&g_PerfLog, zone);
+    klog_str(&g_PerfLog, " pct=");
+    klog_u32(&g_PerfLog, ext->applied_pct);
     for (uint32_t d = 0; d < 4U; d++) {
         klog_str(&g_PerfLog, " D");
         klog_u32(&g_PerfLog, d);
@@ -262,6 +304,45 @@ static void sample_and_log(PERF_EXT *ext) {
     }
     klog_str(&g_PerfLog, "\r\n");
     klog_flush(&g_PerfLog, g_PerfLogPath);
+}
+
+static VOID NTAPI ThermalMonitorThread(PVOID Context) {
+    PERF_EXT *ext = (PERF_EXT *)Context;
+    LARGE_INTEGER interval;
+    interval.QuadPart = -20000000LL; /* 2 seconds relative */
+    uint32_t ticks = 0;
+
+    while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
+        NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, 0, 0, FALSE, &interval);
+        if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) {
+            break;
+        }
+        if (!ext->started || __atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0) {
+            continue;
+        }
+        LONG peak = 20000;
+        for (uint32_t t = 0; t < 3U; t++) {
+            LONG v = read_tsens_max_mc(ext->tsens_va[t]);
+            if (v > peak) peak = v;
+        }
+        ext->max_temp_mc = peak;
+        ULONG prev_zone = ext->thermal_zone;
+        ULONG zone = compute_thermal_zone(prev_zone, peak);
+        ext->thermal_zone = zone;
+
+        ULONG z_pct = zone_to_pct(zone);
+        ULONG u_pct = ext->user_ceiling_pct;
+        ULONG eff_pct = (z_pct < u_pct) ? z_pct : u_pct;
+        BOOLEAN changed = (zone != prev_zone) || (eff_pct != ext->applied_pct);
+        if (eff_pct != ext->applied_pct) {
+            apply_epss_pct(ext, eff_pct);
+        }
+        ticks++;
+        if (changed || (ticks % 30U) == 0U) {
+            sample_and_log(ext);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static void log_sleep_snapshot(PERF_EXT *ext, const char *tag) {
@@ -308,9 +389,11 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
             if (freq.QuadPart > 0 && now.QuadPart >= ext->standby_enter_qpc) {
                 ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
             }
-            /* Restore EPSS non-turbo performance levels on wake */
-            for (uint32_t d = 0; d < 4U; d++) {
-                if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, ext->best_non_turbo[d]);
+            /* Restore EPSS respecting active thermal zone on wake */
+            {
+                ULONG z_pct = zone_to_pct(ext->thermal_zone);
+                ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
+                apply_epss_pct(ext, (z_pct < u_pct) ? z_pct : u_pct);
             }
             log_sleep_snapshot(ext, "EXIT");
         }
@@ -321,6 +404,12 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
 static void perf_cleanup_hw(PERF_EXT *ext) {
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
     ext->started = FALSE;
+    if (ext->thermal_thread) {
+        KeSetEvent(&ext->stop_ev, 0, FALSE);
+        KeWaitForSingleObject(ext->thermal_thread, 0, 0, FALSE, NULL);
+        ObDereferenceObject(ext->thermal_thread);
+        ext->thermal_thread = NULL;
+    }
     if (ext->lpe_reg) { PoUnregisterPowerSettingCallback(ext->lpe_reg); ext->lpe_reg = NULL; }
     if (ext->rsc_va)   { MmUnmapIoSpace((PVOID)ext->rsc_va, SZ_APPS_RSC_DRV2); ext->rsc_va = NULL; }
     if (ext->pdc_va)   { MmUnmapIoSpace((PVOID)ext->pdc_va, SZ_PDC_DRV2); ext->pdc_va = NULL; }
@@ -380,11 +469,22 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     ext->rsc_va = MmMapIoSpace(pa, SZ_APPS_RSC_DRV2, MmNonCached);
                 }
                 discover_epss_luts(ext);
-                for (uint32_t d = 0; d < 4U; d++) {
-                    if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, ext->best_non_turbo[d]);
-                }
+                ext->user_ceiling_pct = 100U;
+                ext->thermal_zone = 0U;
+                apply_epss_pct(ext, 100U);
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
+                {
+                    HANDLE hThread = NULL;
+                    if (NT_SUCCESS(PsCreateSystemThread(&hThread, 0x001F03FFU /*THREAD_ALL_ACCESS*/, NULL, NULL, NULL, ThermalMonitorThread, ext))) {
+                        PVOID thObj = NULL;
+                        if (NT_SUCCESS(ObReferenceObjectByHandle(hThread, 0x001F03FFU, NULL, 0 /*KernelMode*/, &thObj, NULL))) {
+                            ext->thermal_thread = thObj;
+                        }
+                        ZwClose(hThread);
+                    }
+                }
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, LowPowerEpochCb, ext, &ext->lpe_reg);
                 sample_and_log(ext);
                 log_sleep_snapshot(ext, "BOOT");
@@ -443,12 +543,9 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
         } else if (code == IOCTL_PERF_SET_CEILING && in_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
             ULONG pct = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
             if (pct > 100U) pct = 100U;
-            for (uint32_t d = 0; d < 4U; d++) {
-                if (ext->lut_count[d] > 0U) {
-                    ULONG idx = (ext->best_non_turbo[d] * pct) / 100U;
-                    vote_epss_level(ext, d, idx);
-                }
-            }
+            ext->user_ceiling_pct = pct;
+            ULONG z_pct = zone_to_pct(ext->thermal_zone);
+            apply_epss_pct(ext, (pct < z_pct) ? pct : z_pct);
         } else if (out_len >= sizeof(LONG) && Irp->AssociatedIrp.SystemBuffer) {
             *(LONG *)Irp->AssociatedIrp.SystemBuffer = ext->max_temp_mc;
             info = sizeof(LONG);
