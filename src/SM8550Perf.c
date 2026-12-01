@@ -109,6 +109,21 @@ static const uint8_t kGuidLowPowerEpoch[16] = {
     0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
 };
 
+#define CPU_THERMAL_ZONES           14U
+#define CPU_TRIP0_MC                90000
+#define CPU_TRIP1_MC                95000
+#define CPU_TRIP_HYST_MC            2000
+#define THERMAL_NO_TARGET           (-1)
+
+typedef struct _CPU_TZ_STATE {
+    LONG    prev_mc;
+    BOOLEAN init;
+    BOOLEAN trip0_active;
+    BOOLEAN trip1_active;
+    LONG    target0;
+    LONG    target1;
+} CPU_TZ_STATE;
+
 typedef struct _PERF_EXT {
     PDEVICE_OBJECT lower_dev;
     PDEVICE_OBJECT pdo;
@@ -119,11 +134,13 @@ typedef struct _PERF_EXT {
     volatile void *rsc_va;       /* 0x17A20000 apps_rsc DRV2 */
     PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback handle */
     volatile LONG  max_temp_mc;
-    volatile ULONG thermal_zone;
+    volatile ULONG thermal_zone; /* 0=normal, 1=trip0(90C) active, 2=trip1(95C) active */
     ULONG          lut_count[4];
     ULONG          lut_khz[4][EPSS_MAX_LUT_ENTRIES];
     ULONG          best_non_turbo[4];
+    BOOLEAN        per_core_dcvs[4];
     volatile ULONG current_level[4];
+    ULONG          lmh_hw_khz[4];
     volatile ULONG standby_entries;
     volatile ULONG standby_exits;
     volatile ULONG last_standby_ms;
@@ -140,8 +157,8 @@ typedef struct _PERF_EXT {
     volatile ULONG applied_pct;
     ULONG          cluster_util[4];      /* L3, Silver(0-2), Gold(3-6), Prime(7) */
     LONG           cluster_temp_mc[4];   /* per-cluster TSENS peak (mC) */
-    LONG           cluster_prev_mc[4];   /* previous tick for step_wise trend */
-    ULONG          cluster_cool_st[4];   /* mainline step_wise cooling state (0..best_non_turbo) */
+    ULONG          cluster_cool_st[4];   /* mainline gov_step_wise cooling state (D1..D3; D0 L3 never thermally cooled) */
+    CPU_TZ_STATE   cpu_tz[CPU_THERMAL_ZONES];
     SYS_PROC_PERF_INFO prev_perf[SM8550_MAX_CPUS];
     BOOLEAN        prev_perf_valid;
     BOOLEAN        wdt_armed;
@@ -224,8 +241,12 @@ static void discover_epss_luts(PERF_EXT *ext) {
         volatile void *base = ext->epss_va[d];
         ext->lut_count[d] = 0;
         ext->best_non_turbo[d] = 0;
+        ext->per_core_dcvs[d] = FALSE;
         if (!base) continue;
         if ((mmio_read32(base, EPSS_REG_ENABLE) & 1U) == 0U) continue;
+        if (d > 0U && (mmio_read32(base, EPSS_REG_DCVS_CTRL) & 1U) != 0U) {
+            ext->per_core_dcvs[d] = TRUE;
+        }
         ULONG prev_khz = 0, best_idx = 0, best_khz = 0;
         for (uint32_t i = 0; i < EPSS_MAX_LUT_ENTRIES; i++) {
             uint32_t row = mmio_read32(base, EPSS_REG_LUT_BASE + i * EPSS_REG_LUT_ROW_SIZE);
@@ -241,86 +262,180 @@ static void discover_epss_luts(PERF_EXT *ext) {
     }
 }
 
-static LONG read_tsens_range_mc(volatile void *base, uint32_t s_lo, uint32_t s_hi) {
-    LONG peak = 20000;
-    if (!base) return peak;
-    for (uint32_t s = s_lo; s <= s_hi && s < 16U; s++) {
-        uint32_t r[3];
-        int32_t picked = 0;
-        BOOLEAN ok = FALSE;
-        for (uint32_t k = 0; k < 3U; k++) r[k] = mmio_read32(base, TSENS_TM_SN_STATUS(s));
-        for (uint32_t k = 0; k < 3U; k++) {
-            if (r[k] & TSENS_SENSOR_VALID_BIT) {
+static BOOLEAN read_tsens_sensor_mc(volatile void *base, uint32_t s, LONG *out_mc) {
+    if (!base || s >= 16U) return FALSE;
+    uint32_t r[3];
+    int32_t picked = 0;
+    BOOLEAN ok = FALSE;
+    for (uint32_t k = 0; k < 3U; k++) r[k] = mmio_read32(base, TSENS_TM_SN_STATUS(s));
+    for (uint32_t k = 0; k < 3U; k++) {
+        if (r[k] & TSENS_SENSOR_VALID_BIT) {
+            uint32_t f = r[k] & TSENS_TEMP_MASK;
+            picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
+            ok = TRUE;
+            break;
+        }
+    }
+    if (!ok) {
+        for (uint32_t k = 1U; k < 3U; k++) {
+            if ((r[k] & TSENS_TEMP_MASK) == (r[k - 1U] & TSENS_TEMP_MASK)) {
                 uint32_t f = r[k] & TSENS_TEMP_MASK;
                 picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
                 ok = TRUE;
                 break;
             }
         }
-        if (!ok) {
-            for (uint32_t k = 1U; k < 3U; k++) {
-                if ((r[k] & TSENS_TEMP_MASK) == (r[k - 1U] & TSENS_TEMP_MASK)) {
-                    uint32_t f = r[k] & TSENS_TEMP_MASK;
-                    picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
-                    ok = TRUE;
-                    break;
-                }
-            }
-        }
-        if (!ok) continue;
-        LONG mc = (LONG)picked * 100;
-        if (mc > peak && mc < 130000) peak = mc;
+    }
+    if (!ok) return FALSE;
+    LONG mc = (LONG)picked * 100;
+    if (mc <= -40000 || mc >= 130000) return FALSE;
+    *out_mc = mc;
+    return TRUE;
+}
+
+static LONG read_tsens_max_mc(volatile void *base) {
+    LONG peak = 20000;
+    if (!base) return peak;
+    for (uint32_t s = 0; s < 16U; s++) {
+        LONG mc = 0;
+        if (read_tsens_sensor_mc(base, s, &mc) && mc > peak) peak = mc;
     }
     return peak;
 }
 
-static LONG read_tsens_max_mc(volatile void *base) {
-    return read_tsens_range_mc(base, 0U, 15U);
+/* Exact mainline Linux drivers/thermal/gov_step_wise.c get_target_state() */
+static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN throttle, BOOLEAN initialized, LONG old_target) {
+    if (!initialized) {
+        if (throttle) {
+            LONG nxt = cur_state + 1;
+            return (nxt > upper) ? upper : nxt;
+        }
+        return THERMAL_NO_TARGET;
+    }
+    if (throttle) {
+        if (trend > 0) {
+            LONG nxt = cur_state + 1;
+            return (nxt > upper) ? upper : nxt;
+        }
+        if (trend < 0) {
+            LONG lo = (upper > 0) ? 1 : 0;
+            LONG nxt = cur_state - 1;
+            if (nxt < lo) nxt = lo;
+            if (nxt > upper) nxt = upper;
+            return nxt;
+        }
+    } else if (trend < 0) {
+        return THERMAL_NO_TARGET;
+    }
+    return old_target;
 }
 
-/* Mainline Linux sm8550.dtsi CPU thermal-zones + gov_step_wise.c per-cluster cooling:
- *   D1 Silver (cpu0..2): TSENS1 sensors 1..3
- *   D2 Gold   (cpu3..6): TSENS0 sensors 5..12
- *   D3 Prime  (cpu7):    TSENS0 sensors 13..14
- *   Trips: passive0 = 90000 mC, passive1 = 95000 mC, hysteresis = 2000 mC (88000 mC release). */
+/* Exact mainline Linux sm8550.dtsi 14 CPU thermal-zones + gov_step_wise.c:
+ *   Zones 0..2:   cpu0..2-thermal            (TSENS1 1..3)  -> D1 Silver
+ *   Zones 3..10:  cpu3..6-{top,bottom}       (TSENS0 5..12) -> D2 Gold/Gold+
+ *   Zones 11..13: cpu7-{top,middle,bottom}   (TSENS0 13..15)-> D3 Prime
+ *   Trips: trip0 = 90000 mC (hyst 2000), trip1 = 95000 mC (hyst 2000).
+ *   D0 (epss_l3) is an interconnect, NOT a thermal cooling device in mainline sm8550.dtsi! */
 static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
-    LONG t1 = read_tsens_range_mc(ext->tsens_va[1], 1U, 3U);   /* Silver cpu0..2 */
-    LONG t2 = read_tsens_range_mc(ext->tsens_va[0], 5U, 12U);  /* Gold cpu3..6 */
-    LONG t3 = read_tsens_range_mc(ext->tsens_va[0], 13U, 14U); /* Prime cpu7 */
-    LONG t0 = t1;
-    if (t2 > t0) t0 = t2;
-    if (t3 > t0) t0 = t3;
-    LONG temps[4] = { t0, t1, t2, t3 };
+    static const struct { uint8_t tsens; uint8_t sensor; uint8_t domain; } kCpuZones[CPU_THERMAL_ZONES] = {
+        { 1,  1, 1 }, { 1,  2, 1 }, { 1,  3, 1 },                         /* cpu0..2 (Silver) */
+        { 0,  5, 2 }, { 0,  6, 2 }, { 0,  7, 2 }, { 0,  8, 2 },           /* cpu3..4 top/bot (Gold) */
+        { 0,  9, 2 }, { 0, 10, 2 }, { 0, 11, 2 }, { 0, 12, 2 },           /* cpu5..6 top/bot (Gold) */
+        { 0, 13, 3 }, { 0, 14, 3 }, { 0, 15, 3 },                         /* cpu7 top/mid/bot (Prime) */
+    };
 
-    LONG global_peak = t0;
+    LONG cpeak[4] = { 20000, 20000, 20000, 20000 };
+    ULONG new_cool[4] = { 0, 0, 0, 0 };
+    ULONG active_trip = 0U;
+
+    for (uint32_t z = 0; z < CPU_THERMAL_ZONES; z++) {
+        uint32_t d = kCpuZones[z].domain;
+        LONG cur = 0;
+        if (!read_tsens_sensor_mc(ext->tsens_va[kCpuZones[z].tsens], kCpuZones[z].sensor, &cur)) {
+            continue;
+        }
+        if (cur > cpeak[d]) cpeak[d] = cur;
+        if (cur > cpeak[0]) cpeak[0] = cur;
+
+        CPU_TZ_STATE *st = &ext->cpu_tz[z];
+        LONG prev = st->init ? st->prev_mc : cur;
+        st->prev_mc = cur;
+
+        if (!st->trip0_active) {
+            if (cur >= CPU_TRIP0_MC) st->trip0_active = TRUE;
+        } else if (cur < (CPU_TRIP0_MC - CPU_TRIP_HYST_MC)) {
+            st->trip0_active = FALSE;
+        }
+        if (!st->trip1_active) {
+            if (cur >= CPU_TRIP1_MC) st->trip1_active = TRUE;
+        } else if (cur < (CPU_TRIP1_MC - CPU_TRIP_HYST_MC)) {
+            st->trip1_active = FALSE;
+        }
+
+        if (st->trip1_active && active_trip < 2U) active_trip = 2U;
+        else if (st->trip0_active && active_trip < 1U) active_trip = 1U;
+
+        LONG upper = (LONG)ext->best_non_turbo[d];
+        LONG cur_st = (LONG)ext->cluster_cool_st[d];
+        LONG trend = (cur > prev) ? 1 : ((cur < prev) ? -1 : 0);
+
+        st->target0 = stepwise_get_target(cur_st, upper, trend, st->trip0_active, st->init, st->target0);
+        st->target1 = stepwise_get_target(cur_st, upper, trend, st->trip1_active, st->init, st->target1);
+        st->init = TRUE;
+
+        if (st->target0 > (LONG)new_cool[d]) new_cool[d] = (ULONG)st->target0;
+        if (st->target1 > (LONG)new_cool[d]) new_cool[d] = (ULONG)st->target1;
+    }
+
+    ext->cluster_cool_st[0] = 0U; /* L3 never thermally cooled independently */
+    for (uint32_t d = 0; d < 4U; d++) {
+        ext->cluster_temp_mc[d] = cpeak[d];
+        if (d > 0U) ext->cluster_cool_st[d] = new_cool[d];
+    }
+    ext->thermal_zone = active_trip;
+
+    LONG global_peak = cpeak[0];
     for (uint32_t t = 0; t < 3U; t++) {
         LONG v = read_tsens_max_mc(ext->tsens_va[t]);
         if (v > global_peak) global_peak = v;
     }
-
-    for (uint32_t d = 0; d < 4U; d++) {
-        LONG cur = temps[d];
-        LONG prev = (ext->cluster_prev_mc[d] > 0) ? ext->cluster_prev_mc[d] : cur;
-        ext->cluster_temp_mc[d] = cur;
-        ext->cluster_prev_mc[d] = cur;
-        ULONG max_cool = ext->best_non_turbo[d];
-        if (cur >= 95000) {
-            /* trip-point1 (95C): aggressive step_wise throttle */
-            ULONG step = (cur >= 100000) ? 2U : 1U;
-            ext->cluster_cool_st[d] = (ext->cluster_cool_st[d] + step < max_cool) ? (ext->cluster_cool_st[d] + step) : max_cool;
-        } else if (cur >= 90000) {
-            /* trip-point0 (90C): throttle 1 OPP step if rising or stable */
-            if (cur >= prev && ext->cluster_cool_st[d] < max_cool) {
-                ext->cluster_cool_st[d]++;
-            }
-        } else if (cur < 88000) {
-            /* Below trip0 - hysteresis (90C - 2C = 88C): relax 1 OPP step if dropping or stable */
-            if (cur <= prev && ext->cluster_cool_st[d] > 0U) {
-                ext->cluster_cool_st[d]--;
-            }
-        }
-    }
     return global_peak;
+}
+
+/* Exact mainline sm8550.dtsi cpu{0,3,7}_opp_table -> epss_l3 interconnect mapping (opp-peak-kBps[2] / 32) */
+static ULONG mainline_l3_khz_for_cluster(uint32_t domain, ULONG cpu_khz) {
+    typedef struct { ULONG cpu_khz; ULONG l3_khz; } L3_MAP;
+    static const L3_MAP kSilverL3[] = {
+        { 307200U,  307200U }, { 441600U,  384000U }, { 556800U,  499200U }, { 672000U,  499200U },
+        { 787200U,  729600U }, { 902400U,  844800U }, { 1017600U, 940800U }, { 1113600U, 1056000U },
+        { 1228800U, 1152000U }, { 1344000U, 1267200U }, { 1459200U, 1267200U }, { 1555200U, 1478400U },
+        { 1670400U, 1478400U }, { 1785600U, 1478400U }, { 1900800U, 1689600U }, { 2016000U, 1804800U },
+    };
+    static const L3_MAP kGoldL3[] = {
+        { 499200U,  307200U }, { 614400U,  499200U }, { 729600U,  499200U }, { 844800U,  499200U },
+        { 940800U,  729600U }, { 1056000U, 729600U }, { 1171200U, 940800U }, { 1286400U, 940800U },
+        { 1401600U, 1056000U }, { 1536000U, 1056000U }, { 1651200U, 1267200U }, { 1785600U, 1267200U },
+        { 1920000U, 1267200U }, { 2054400U, 1478400U }, { 2188800U, 1478400U }, { 2323200U, 1478400U },
+        { 2457600U, 1478400U }, { 2592000U, 1478400U }, { 2707200U, 1478400U }, { 2803200U, 1689600U },
+    };
+    static const L3_MAP kPrimeL3[] = {
+        { 595200U,  307200U }, { 729600U,  499200U }, { 864000U,  499200U }, { 998400U,  729600U },
+        { 1132800U, 729600U }, { 1248000U, 940800U }, { 1363200U, 940800U }, { 1478400U, 1056000U },
+        { 1593600U, 1056000U }, { 1708800U, 1267200U }, { 1843200U, 1267200U }, { 1977600U, 1267200U },
+        { 2092800U, 1478400U }, { 2227200U, 1478400U }, { 2342400U, 1478400U }, { 2476800U, 1478400U },
+        { 2592000U, 1478400U }, { 2726400U, 1478400U }, { 2841600U, 1689600U }, { 2956800U, 1689600U },
+        { 3187200U, 1689600U },
+    };
+    const L3_MAP *tbl = (domain == 1U) ? kSilverL3 : ((domain == 2U) ? kGoldL3 : kPrimeL3);
+    size_t cnt = (domain == 1U) ? (sizeof(kSilverL3) / sizeof(kSilverL3[0]))
+               : ((domain == 2U) ? (sizeof(kGoldL3) / sizeof(kGoldL3[0]))
+                                 : (sizeof(kPrimeL3) / sizeof(kPrimeL3[0])));
+    ULONG res = tbl[0].l3_khz;
+    for (size_t i = 0; i < cnt; i++) {
+        res = tbl[i].l3_khz;
+        if (tbl[i].cpu_khz >= cpu_khz) break;
+    }
+    return res;
 }
 
 static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
@@ -329,59 +444,58 @@ static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
     if (domain == 0U) {
         mmio_write32(ext->epss_va[0], EPSS_REG_L3_VOTE, idx);
     } else {
-        uint32_t ncpu = g_DomainCpus[domain];
-        for (uint32_t c = 0; c < ncpu; c++) {
-            mmio_write32(ext->epss_va[domain], EPSS_REG_PERF_STATE + c * 4U, idx);
+        /* Mainline qcom-cpufreq-hw.c:123-127: always write reg_perf_state, plus per-core if per_core_dcvs */
+        mmio_write32(ext->epss_va[domain], EPSS_REG_PERF_STATE, idx);
+        if (ext->per_core_dcvs[domain]) {
+            uint32_t ncpu = g_DomainCpus[domain];
+            for (uint32_t c = 1; c < ncpu; c++) {
+                mmio_write32(ext->epss_va[domain], EPSS_REG_PERF_STATE + c * 4U, idx);
+            }
         }
     }
     ext->current_level[domain] = idx;
 }
 
+static void vote_l3_from_clusters(PERF_EXT *ext) {
+    if (ext->lut_count[0] == 0U) return;
+    ULONG req_l3_khz = 307200U;
+    for (uint32_t d = 1U; d < 4U; d++) {
+        if (ext->lut_count[d] == 0U) continue;
+        ULONG cur_khz = ext->lut_khz[d][ext->current_level[d]];
+        ULONG need = mainline_l3_khz_for_cluster(d, cur_khz);
+        if (need > req_l3_khz) req_l3_khz = need;
+    }
+    ULONG best0 = ext->best_non_turbo[0];
+    ULONG target0 = 0U;
+    for (ULONG i = 0U; i <= best0 && i < ext->lut_count[0]; i++) {
+        target0 = i;
+        if (ext->lut_khz[0][i] >= req_l3_khz) break;
+    }
+    if (target0 != ext->current_level[0]) {
+        vote_epss_level(ext, 0U, target0);
+    }
+}
+
 static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
     if (pct > 100U) pct = 100U;
-    for (uint32_t d = 0; d < 4U; d++) {
+    for (uint32_t d = 1U; d < 4U; d++) {
         if (ext->lut_count[d] > 0U) {
-            ULONG idx = (ext->best_non_turbo[d] * pct) / 100U;
+            ULONG best = ext->best_non_turbo[d];
+            ULONG cool = ext->cluster_cool_st[d];
+            ULONG thermal_max = (cool < best) ? (best - cool) : 0U;
+            ULONG idx = (best * pct) / 100U;
+            if (idx > thermal_max) idx = thermal_max;
             vote_epss_level(ext, d, idx);
         }
     }
+    vote_l3_from_clusters(ext);
     ext->applied_pct = pct;
 }
 
-static ULONG compute_thermal_zone(ULONG prev_zone, LONG peak_mc) {
-    /* Aligned with mainline sm8550.dtsi TSENS0/1/2 passive thermal curve for fanless tablet:
-     *   Z0 (<75C): 100% full boost | Z1 (75..81C): 70% | Z2 (82..87C): 50%
-     *   Z3 (88..93C): 30%          | Z4 (>=94C): 15% emergency protection */
-    ULONG z = prev_zone;
-    if (peak_mc >= 94000) {
-        z = 4U;
-    } else if (peak_mc >= 88000) {
-        if (z < 3U || peak_mc < 90000) z = 3U;
-    } else if (peak_mc >= 82000) {
-        if (z < 2U || peak_mc < 84000) z = 2U;
-    } else if (peak_mc >= 75000) {
-        if (z < 1U || peak_mc < 78000) z = 1U;
-    } else if (peak_mc < 71000) {
-        z = 0U;
-    } else if (z > 1U) {
-        z = 1U;
-    }
-    return z;
-}
-
-static ULONG zone_to_pct(ULONG zone) {
-    switch (zone) {
-        case 4U: return 15U;
-        case 3U: return 30U;
-        case 2U: return 50U;
-        case 1U: return 70U;
-        default: return 100U;
-    }
-}
-
 /* Sample real per-CPU utilization (Windows NT SystemProcessorPerformanceInformation)
- * and run mainline Linux schedutil (+25% capacity headroom, instant ramp-up, smooth decay)
- * independently across SM8550 EPSS domains: L3(0), Silver(0..2), Gold/Gold+(3..6), Prime(7). */
+ * and run exact mainline Linux schedutil (next_khz = max_khz * util * 1.25, CPUFREQ_RELATION_L,
+ * no invented down-step damping since 100 ms tick >> 1 ms rate_limit_us) across D1..D3,
+ * then vote D0 (epss_l3) strictly from sm8550.dtsi cpu{0,3,7}_opp_table interconnect entries. */
 static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     SYS_PROC_PERF_INFO cur[SM8550_MAX_CPUS];
     ULONG ret_len = 0;
@@ -415,7 +529,7 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     }
 
     /* Aggregate per SM8550 EPSS cluster (mainline sm8550.dtsi):
-     *   D1 Silver = max(cpu 0..2), D2 Gold/Gold+ = max(cpu 3..6), D3 Prime = cpu 7, D0 L3 = max(D1..D3) */
+     *   D1 Silver = max(cpu 0..2), D2 Gold/Gold+ = max(cpu 3..6), D3 Prime = cpu 7 */
     ULONG u1 = cpu_u[0];
     if (cpu_u[1] > u1) u1 = cpu_u[1];
     if (cpu_u[2] > u1) u1 = cpu_u[2];
@@ -432,7 +546,7 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     ext->cluster_util[3] = u3;
     ext->applied_pct = ceiling_pct;
 
-    for (uint32_t d = 0; d < 4U; d++) {
+    for (uint32_t d = 1U; d < 4U; d++) {
         if (ext->lut_count[d] == 0U) continue;
         ULONG best = ext->best_non_turbo[d];
         ULONG cool = ext->cluster_cool_st[d];
@@ -451,19 +565,18 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
         }
         if (target_idx > max_idx) target_idx = max_idx;
 
-        ULONG cur_idx = ext->current_level[d];
-        ULONG next_idx = target_idx;
-        if (target_idx < cur_idx) {
-            /* Smooth rate-limited down-scaling */
-            ULONG diff = cur_idx - target_idx;
-            ULONG step = (diff + 1U) / 2U;
-            next_idx = (cur_idx > step) ? (cur_idx - step) : 0U;
-            if (next_idx < target_idx) next_idx = target_idx;
+        if (target_idx != ext->current_level[d]) {
+            vote_epss_level(ext, d, target_idx);
         }
-        if (next_idx != cur_idx) {
-            vote_epss_level(ext, d, next_idx);
+        /* Mainline qcom-cpufreq-hw.c:142-144: read EPSS_REG_DOMAIN_STATE (hardware LMh freq) */
+        if (ext->epss_va[d]) {
+            ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU;
+            ext->lmh_hw_khz[d] = lval * EPSS_XO_KHZ;
         }
     }
+
+    /* Mainline sm8550.dtsi epss_l3 interconnect: driven strictly by active Silver/Gold/Prime OPPs */
+    vote_l3_from_clusters(ext);
 }
 
 static void sample_and_log(PERF_EXT *ext) {
@@ -486,6 +599,12 @@ static void sample_and_log(PERF_EXT *ext) {
         klog_str(&g_PerfLog, "MHz(");
         klog_u32(&g_PerfLog, ext->cluster_util[d]);
         klog_str(&g_PerfLog, "%)");
+        if (d > 0U && ext->lmh_hw_khz[d] > 0U && ext->lut_count[d] > 0U &&
+            ext->lmh_hw_khz[d] + 50000U < ext->lut_khz[d][ext->current_level[d]]) {
+            klog_str(&g_PerfLog, "[lmh=");
+            klog_u32(&g_PerfLog, ext->lmh_hw_khz[d] / 1000U);
+            klog_str(&g_PerfLog, "]");
+        }
     }
     if (ext->wdt_armed) {
         klog_str(&g_PerfLog, " wdt=");
@@ -637,10 +756,9 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
             continue;
         }
         ULONG prev_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
-        if ((ticks % 5U) == 1U) { /* Sample per-cluster TSENS0/1/2 + mainline step_wise every 500 ms */
+        if ((ticks % 5U) == 1U) { /* Sample 14 CPU thermal zones + mainline gov_step_wise every 500 ms */
             LONG peak = update_cluster_stepwise_thermal(ext);
             ext->max_temp_mc = peak;
-            ext->thermal_zone = compute_thermal_zone(ext->thermal_zone, peak);
         }
 
         ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
@@ -698,11 +816,10 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
             if (freq.QuadPart > 0 && now.QuadPart >= ext->standby_enter_qpc) {
                 ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
             }
-            /* Restore EPSS respecting active thermal zone on wake */
+            /* Restore EPSS respecting active mainline step_wise cooling state on wake */
             {
-                ULONG z_pct = zone_to_pct(ext->thermal_zone);
                 ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
-                apply_epss_pct(ext, (z_pct < u_pct) ? z_pct : u_pct);
+                apply_epss_pct(ext, u_pct);
             }
             log_sleep_snapshot(ext, "EXIT");
         }
@@ -780,7 +897,7 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 discover_epss_luts(ext);
                 ext->user_ceiling_pct = 100U;
                 ext->thermal_zone = 0U;
-                apply_epss_pct(ext, zone_to_pct(0U));
+                apply_epss_pct(ext, 100U);
                 {
                     uint64_t wdt_st = 0;
                     uint64_t rc = gunyah_wdt_smc(GH_WDT_STATUS_SMC, &wdt_st);
@@ -864,8 +981,7 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
             ULONG pct = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
             if (pct > 100U) pct = 100U;
             ext->user_ceiling_pct = pct;
-            ULONG z_pct = zone_to_pct(ext->thermal_zone);
-            apply_epss_pct(ext, (pct < z_pct) ? pct : z_pct);
+            apply_epss_pct(ext, pct);
         } else if (out_len >= sizeof(LONG) && Irp->AssociatedIrp.SystemBuffer) {
             *(LONG *)Irp->AssociatedIrp.SystemBuffer = ext->max_temp_mc;
             info = sizeof(LONG);
