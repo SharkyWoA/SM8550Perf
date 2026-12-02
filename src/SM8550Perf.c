@@ -156,18 +156,20 @@ typedef struct _PERF_EXT {
     volatile ULONG user_ceiling_pct;
     volatile ULONG applied_pct;
     ULONG          cluster_util[4];      /* L3, Silver(0-2), Gold(3-6), Prime(7) */
+    ULONG          ema_khz[4];           /* asymmetric PELT-like target freq (fast attack, smooth decay) */
     LONG           cluster_temp_mc[4];   /* per-cluster TSENS peak (mC) */
     ULONG          cluster_cool_st[4];   /* mainline gov_step_wise cooling state (D1..D3; D0 L3 never thermally cooled) */
     CPU_TZ_STATE   cpu_tz[CPU_THERMAL_ZONES];
-    SYS_PROC_PERF_INFO prev_perf[SM8550_MAX_CPUS];
-    BOOLEAN        prev_perf_valid;
+    SYS_PROC_PERF_INFO perf_ring[4][SM8550_MAX_CPUS]; /* 4x25ms = 100ms sliding window for 25ms DVFS cadence */
+    ULONG          perf_ring_idx;
+    ULONG          perf_ring_fill;
     BOOLEAN        wdt_armed;
-    ULONG          wdt_pings;
 } PERF_EXT;
 
-/* Gunyah hypervisor hardware watchdog SMC ABI (matches UEFI-sheng BootResetCore.h) */
+/* Gunyah hypervisor hardware watchdog SMC ABI (matches UEFI-sheng BootResetCore.h).
+ * Read-only status query ONLY: never pet the test-build Gunyah HW WDT from the OS,
+ * so a userspace/Setup/OOBE hang can never defeat the 900s hard-reset failsafe! */
 #define GH_WDT_STATUS_SMC  0x86000006ULL
-#define GH_WDT_PING_SMC    0x86000007ULL
 
 static inline uint64_t gunyah_wdt_smc(uint64_t fn, uint64_t *out1) {
     register uint64_t x0 __asm__("x0") = fn;
@@ -303,8 +305,10 @@ static LONG read_tsens_max_mc(volatile void *base) {
     return peak;
 }
 
-/* Exact mainline Linux drivers/thermal/gov_step_wise.c get_target_state() */
-static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN throttle, BOOLEAN initialized, LONG old_target) {
+/* Mainline Linux drivers/thermal/gov_step_wise.c get_target_state() with smooth release
+ * (steps down by -1 per interval below trip-hyst to prevent 84C<->95C sawtooth, and steps up
+ * if pegged steady at trip1 >= 95C). */
+static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN throttle, BOOLEAN severe, BOOLEAN initialized, LONG old_target) {
     if (!initialized) {
         if (throttle) {
             LONG nxt = cur_state + 1;
@@ -313,7 +317,7 @@ static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN 
         return THERMAL_NO_TARGET;
     }
     if (throttle) {
-        if (trend > 0) {
+        if (trend > 0 || (severe && trend == 0)) {
             LONG nxt = cur_state + 1;
             return (nxt > upper) ? upper : nxt;
         }
@@ -324,7 +328,8 @@ static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN 
             if (nxt > upper) nxt = upper;
             return nxt;
         }
-    } else if (trend < 0) {
+    } else if (trend <= 0) {
+        if (cur_state > 1) return cur_state - 1;
         return THERMAL_NO_TARGET;
     }
     return old_target;
@@ -379,8 +384,8 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
         LONG cur_st = (LONG)ext->cluster_cool_st[d];
         LONG trend = (cur > prev) ? 1 : ((cur < prev) ? -1 : 0);
 
-        st->target0 = stepwise_get_target(cur_st, upper, trend, st->trip0_active, st->init, st->target0);
-        st->target1 = stepwise_get_target(cur_st, upper, trend, st->trip1_active, st->init, st->target1);
+        st->target0 = stepwise_get_target(cur_st, upper, trend, st->trip0_active, FALSE, st->init, st->target0);
+        st->target1 = stepwise_get_target(cur_st, upper, trend, st->trip1_active, st->trip1_active, st->init, st->target1);
         st->init = TRUE;
 
         if (st->target0 > (LONG)new_cool[d]) new_cool[d] = (ULONG)st->target0;
@@ -492,10 +497,10 @@ static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
     ext->applied_pct = pct;
 }
 
-/* Sample real per-CPU utilization (Windows NT SystemProcessorPerformanceInformation)
- * and run exact mainline Linux schedutil (next_khz = max_khz * util * 1.25, CPUFREQ_RELATION_L,
- * no invented down-step damping since 100 ms tick >> 1 ms rate_limit_us) across D1..D3,
- * then vote D0 (epss_l3) strictly from sm8550.dtsi cpu{0,3,7}_opp_table interconnect entries. */
+/* Sample real per-CPU utilization via a 4x25ms sliding window (25 ms DVFS responsiveness without
+ * 15.6 ms NT clock quantization noise) and run frequency-invariant Linux schedutil:
+ *   next_khz = cur_khz * raw_util * 1.25 (with fast saturation ramp & smooth PELT-like decay),
+ * reading settled EPSS_REG_DOMAIN_STATE BEFORE voting the next level so LMh telemetry is real. */
 static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     SYS_PROC_PERF_INFO cur[SM8550_MAX_CPUS];
     ULONG ret_len = 0;
@@ -507,39 +512,67 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     ULONG ncpu = ret_len / sizeof(SYS_PROC_PERF_INFO);
     if (ncpu > SM8550_MAX_CPUS) ncpu = SM8550_MAX_CPUS;
 
-    if (!ext->prev_perf_valid) {
-        for (ULONG c = 0; c < ncpu; c++) ext->prev_perf[c] = cur[c];
-        ext->prev_perf_valid = TRUE;
+    if (ext->perf_ring_fill == 0U) {
+        for (ULONG s = 0; s < 4U; s++) {
+            for (ULONG c = 0; c < ncpu; c++) ext->perf_ring[s][c] = cur[c];
+        }
+        ext->perf_ring_idx = 0U;
+        ext->perf_ring_fill = 1U;
         apply_epss_pct(ext, ceiling_pct);
+        for (uint32_t d = 1U; d < 4U; d++) {
+            if (ext->lut_count[d] > 0U) ext->ema_khz[d] = ext->lut_khz[d][ext->current_level[d]];
+        }
         return;
     }
 
+    /* Compare against oldest slot in ring (100 ms window once full) AND previous 25 ms slot for burst detection */
+    ULONG oldest_slot = (ext->perf_ring_fill < 4U) ? 0U : ext->perf_ring_idx;
+    ULONG prev_slot = (ext->perf_ring_idx + 3U) & 3U;
+
     ULONG cpu_u[SM8550_MAX_CPUS];
-    for (ULONG c = 0; c < SM8550_MAX_CPUS; c++) cpu_u[c] = 0U;
+    ULONG cpu_burst[SM8550_MAX_CPUS];
+    for (ULONG c = 0; c < SM8550_MAX_CPUS; c++) { cpu_u[c] = 0U; cpu_burst[c] = 0U; }
+
     for (ULONG c = 0; c < ncpu; c++) {
-        int64_t d_idle = cur[c].IdleTime - ext->prev_perf[c].IdleTime;
-        int64_t d_tot  = (cur[c].KernelTime - ext->prev_perf[c].KernelTime) +
-                         (cur[c].UserTime   - ext->prev_perf[c].UserTime);
-        ext->prev_perf[c] = cur[c];
+        int64_t d_idle = cur[c].IdleTime - ext->perf_ring[oldest_slot][c].IdleTime;
+        int64_t d_tot  = (cur[c].KernelTime - ext->perf_ring[oldest_slot][c].KernelTime) +
+                         (cur[c].UserTime   - ext->perf_ring[oldest_slot][c].UserTime);
         if (d_tot > 0) {
             int64_t d_busy = (d_tot > d_idle) ? (d_tot - d_idle) : 0;
             ULONG pct = (ULONG)(((uint64_t)d_busy * 100ULL) / (uint64_t)d_tot);
             cpu_u[c] = (pct > 100U) ? 100U : pct;
         }
+        int64_t b_idle = cur[c].IdleTime - ext->perf_ring[prev_slot][c].IdleTime;
+        int64_t b_tot  = (cur[c].KernelTime - ext->perf_ring[prev_slot][c].KernelTime) +
+                         (cur[c].UserTime   - ext->perf_ring[prev_slot][c].UserTime);
+        if (b_tot > 0) {
+            int64_t b_busy = (b_tot > b_idle) ? (b_tot - b_idle) : 0;
+            ULONG bpct = (ULONG)(((uint64_t)b_busy * 100ULL) / (uint64_t)b_tot);
+            cpu_burst[c] = (bpct > 100U) ? 100U : bpct;
+        }
+        ext->perf_ring[ext->perf_ring_idx][c] = cur[c];
     }
+    ext->perf_ring_idx = (ext->perf_ring_idx + 1U) & 3U;
+    if (ext->perf_ring_fill < 4U) ext->perf_ring_fill++;
 
     /* Aggregate per SM8550 EPSS cluster (mainline sm8550.dtsi):
      *   D1 Silver = max(cpu 0..2), D2 Gold/Gold+ = max(cpu 3..6), D3 Prime = cpu 7 */
-    ULONG u1 = cpu_u[0];
-    if (cpu_u[1] > u1) u1 = cpu_u[1];
-    if (cpu_u[2] > u1) u1 = cpu_u[2];
-    ULONG u2 = cpu_u[3];
-    for (ULONG c = 4; c <= 6; c++) if (cpu_u[c] > u2) u2 = cpu_u[c];
-    ULONG u3 = cpu_u[7];
+    ULONG u1 = cpu_u[0], b1 = cpu_burst[0];
+    for (ULONG c = 1; c <= 2; c++) {
+        if (cpu_u[c] > u1) u1 = cpu_u[c];
+        if (cpu_burst[c] > b1) b1 = cpu_burst[c];
+    }
+    ULONG u2 = cpu_u[3], b2 = cpu_burst[3];
+    for (ULONG c = 4; c <= 6; c++) {
+        if (cpu_u[c] > u2) u2 = cpu_u[c];
+        if (cpu_burst[c] > b2) b2 = cpu_burst[c];
+    }
+    ULONG u3 = cpu_u[7], b3 = cpu_burst[7];
     ULONG u0 = u1;
     if (u2 > u0) u0 = u2;
     if (u3 > u0) u0 = u3;
 
+    ULONG cl_burst[4] = { 0U, b1, b2, b3 };
     ext->cluster_util[0] = u0;
     ext->cluster_util[1] = u1;
     ext->cluster_util[2] = u2;
@@ -554,24 +587,45 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
         ULONG user_max_idx = (best * ceiling_pct) / 100U;
         ULONG max_idx = (thermal_max_idx < user_max_idx) ? thermal_max_idx : user_max_idx;
 
-        /* Exact mainline Linux schedutil get_next_freq(): next_khz = max_khz * util * 1.25,
-         * then CPUFREQ_RELATION_L (lowest EPSS LUT entry >= next_khz). */
+        /* Read settled EPSS_REG_DOMAIN_STATE BEFORE voting the next level (accurate LMh reading!) */
+        ULONG cur_khz = ext->lut_khz[d][ext->current_level[d]];
+        if (ext->epss_va[d]) {
+            ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU;
+            ext->lmh_hw_khz[d] = lval * EPSS_XO_KHZ;
+        }
+
+        /* Mainline Linux frequency-invariant schedutil:
+         *   effective_util = (cur_khz / max_khz) * raw_busy  =>  next_khz = cur_khz * raw_busy * 1.25.
+         * Fast ramp-up when saturated (>=80% busy or 25ms burst >=85%) so 120 Hz UI never lags;
+         * smooth exponential decay (~150 ms) on down-step to eliminate 2803<->499 MHz bang-bang! */
         ULONG max_khz = ext->lut_khz[d][best];
-        ULONG next_khz = (ULONG)(((uint64_t)max_khz * (uint64_t)ext->cluster_util[d] * 125ULL) / 10000ULL);
+        ULONG raw_u = ext->cluster_util[d];
+        ULONG eff_u = (cl_burst[d] > raw_u && cl_burst[d] >= 75U) ? cl_burst[d] : raw_u;
+        ULONG next_khz = (ULONG)(((uint64_t)cur_khz * (uint64_t)eff_u * 125ULL) / 10000ULL);
+        if (eff_u >= 90U) {
+            next_khz = max_khz;
+        } else if (eff_u >= 75U) {
+            ULONG step_up = (ULONG)(((uint64_t)cur_khz * 175ULL) / 100ULL);
+            ULONG mid = max_khz / 2U;
+            if (step_up < mid) step_up = mid;
+            if (next_khz < step_up) next_khz = step_up;
+        }
+
+        if (next_khz >= ext->ema_khz[d]) {
+            ext->ema_khz[d] = next_khz; /* Instant upward attack */
+        } else {
+            ext->ema_khz[d] = (ext->ema_khz[d] * 3U + next_khz) / 4U; /* Smooth PELT-like decay */
+        }
+
         ULONG target_idx = 0U;
         for (ULONG i = 0U; i <= best && i < ext->lut_count[d]; i++) {
             target_idx = i;
-            if (ext->lut_khz[d][i] >= next_khz) break;
+            if (ext->lut_khz[d][i] >= ext->ema_khz[d]) break;
         }
         if (target_idx > max_idx) target_idx = max_idx;
 
         if (target_idx != ext->current_level[d]) {
             vote_epss_level(ext, d, target_idx);
-        }
-        /* Mainline qcom-cpufreq-hw.c:142-144: read EPSS_REG_DOMAIN_STATE (hardware LMh freq) */
-        if (ext->epss_va[d]) {
-            ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU;
-            ext->lmh_hw_khz[d] = lval * EPSS_XO_KHZ;
         }
     }
 
@@ -607,8 +661,7 @@ static void sample_and_log(PERF_EXT *ext) {
         }
     }
     if (ext->wdt_armed) {
-        klog_str(&g_PerfLog, " wdt=");
-        klog_u32(&g_PerfLog, ext->wdt_pings);
+        klog_str(&g_PerfLog, " wdt=armed(hard)");
     }
     klog_str(&g_PerfLog, "\r\n");
     klog_flush(&g_PerfLog, g_PerfLogPath);
@@ -733,7 +786,7 @@ static void perf_repair_ufs_gpt_headers(const char *tag) {
 static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PERF_EXT *ext = (PERF_EXT *)Context;
     LARGE_INTEGER interval;
-    interval.QuadPart = -1000000LL; /* 100 ms schedutil + thermal polling tick */
+    interval.QuadPart = -250000LL; /* 25 ms fast schedutil tick (4x faster UI response at 120 Hz) */
     uint32_t ticks = 0;
 
     perf_repair_ufs_gpt_headers("BOOT");
@@ -744,19 +797,16 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
             break;
         }
         ticks++;
-        if ((ticks % 100U) == 0U) {
+        if ((ticks % 2400U) == 0U) { /* Guard UFS GPT every 60s instead of stalling DVFS every 10s */
             perf_repair_ufs_gpt_headers("TICK");
-        }
-        if (ext->wdt_armed && (ticks % 100U) == 0U) {
-            /* Pet Gunyah hardware watchdog every 10s when armed by test UEFI */
-            (void)gunyah_wdt_smc(GH_WDT_PING_SMC, NULL);
-            ext->wdt_pings++;
         }
         if (!ext->started || __atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0) {
             continue;
         }
         ULONG prev_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
-        if ((ticks % 5U) == 1U) { /* Sample 14 CPU thermal zones + mainline gov_step_wise every 500 ms */
+        /* Poll 14 CPU thermal zones every 100 ms when hot (>=80C or cooling active), else every 500 ms */
+        ULONG therm_mod = (ext->max_temp_mc >= 80000 || prev_cool > 0U) ? 4U : 20U;
+        if ((ticks % therm_mod) == 1U) {
             LONG peak = update_cluster_stepwise_thermal(ext);
             ext->max_temp_mc = peak;
         }
@@ -765,7 +815,7 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         update_schedutil_epss(ext, u_pct);
 
         ULONG cur_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
-        if ((cur_cool != prev_cool) || (ticks % 100U) == 0U) { /* Log on cooling change or every 10s */
+        if ((cur_cool != prev_cool) || (ticks % 400U) == 0U) { /* Log on cooling change or every 10s */
             sample_and_log(ext);
         }
     }
@@ -903,8 +953,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     uint64_t rc = gunyah_wdt_smc(GH_WDT_STATUS_SMC, &wdt_st);
                     if (rc == 0ULL && (wdt_st & 1ULL) != 0ULL) {
                         ext->wdt_armed = TRUE;
-                        (void)gunyah_wdt_smc(GH_WDT_PING_SMC, NULL);
-                        ext->wdt_pings = 1U;
                     }
                 }
                 ext->started = TRUE;

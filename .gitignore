@@ -8,3 +8,5 @@ tools/build/
 *.cat
 *.cer
 *.exe
+
+build/
