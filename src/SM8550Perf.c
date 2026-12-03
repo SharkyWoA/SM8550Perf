@@ -70,6 +70,16 @@ __declspec(dllimport) NTSTATUS NTAPI ZwQuerySystemInformation(
     ULONG SystemInformationLength,
     PULONG ReturnLength);
 
+__declspec(dllimport) NTSTATUS NTAPI KeWaitForMultipleObjects(
+    ULONG Count,
+    PVOID Object[],
+    ULONG WaitType,
+    ULONG WaitReason,
+    int8_t WaitMode,
+    BOOLEAN Alertable,
+    PLARGE_INTEGER Timeout,
+    PVOID WaitBlockArray);
+
 typedef struct _PERF_STATUS_OUT {
     LONG  max_temp_mc;
     ULONG thermal_zone;
@@ -109,6 +119,12 @@ static const uint8_t kGuidLowPowerEpoch[16] = {
     0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
 };
 
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const uint8_t kGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
+};
+
 #define CPU_THERMAL_ZONES           14U
 #define CPU_TRIP0_MC                90000
 #define CPU_TRIP1_MC                95000
@@ -132,7 +148,8 @@ typedef struct _PERF_EXT {
     volatile void *stats_va;     /* 0x0C3F0000 RPMh sleep stats */
     volatile void *pdc_va;       /* 0x0B220000 PDC v3.2 */
     volatile void *rsc_va;       /* 0x17A20000 apps_rsc DRV2 */
-    PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback handle */
+    PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback(GUID_LOW_POWER_EPOCH) handle */
+    PVOID          disp_reg;     /* PoRegisterPowerSettingCallback(GUID_CONSOLE_DISPLAY_STATE) handle */
     volatile LONG  max_temp_mc;
     volatile ULONG thermal_zone; /* 0=normal, 1=trip0(90C) active, 2=trip1(95C) active */
     ULONG          lut_count[4];
@@ -145,6 +162,7 @@ typedef struct _PERF_EXT {
     volatile ULONG standby_exits;
     volatile ULONG last_standby_ms;
     volatile LONG  in_standby;
+    volatile LONG  display_off;
     LONGLONG       standby_enter_qpc;
     uint32_t       enter_aosd;
     uint32_t       enter_cxsd;
@@ -152,6 +170,7 @@ typedef struct _PERF_EXT {
     volatile LONG  stopping;
     BOOLEAN        started;
     KEVENT         stop_ev;
+    KEVENT         wake_ev;
     PVOID          thermal_thread;
     volatile ULONG user_ceiling_pct;
     volatile ULONG applied_pct;
@@ -785,24 +804,42 @@ static void perf_repair_ufs_gpt_headers(const char *tag) {
 
 static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PERF_EXT *ext = (PERF_EXT *)Context;
-    LARGE_INTEGER interval;
-    interval.QuadPart = -250000LL; /* 25 ms fast schedutil tick (4x faster UI response at 120 Hz) */
+    LARGE_INTEGER interval_active, interval_idle;
+    interval_active.QuadPart = -250000LL;   /* 25 ms fast schedutil tick while display is ON */
+    interval_idle.QuadPart   = -20000000LL; /* 2000 ms low-wake tick while display is OFF / standby (98.75% fewer wakeups) */
     uint32_t ticks = 0;
+    uint32_t elapsed_ms_gpt = 0;
+    PVOID wait_objs[2] = { &ext->stop_ev, &ext->wake_ev };
 
     perf_repair_ufs_gpt_headers("BOOT");
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
-        NTSTATUS wt = KeWaitForSingleObject(&ext->stop_ev, 0, 0, FALSE, &interval);
+        BOOLEAN low_pwr = (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0 ||
+                           __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0);
+        LARGE_INTEGER *cur_iv = low_pwr ? &interval_idle : &interval_active;
+        NTSTATUS wt = KeWaitForMultipleObjects(2U, wait_objs, 1U /*WaitAny*/, 0, 0, FALSE, cur_iv, NULL);
         if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) {
             break;
         }
-        ticks++;
-        if ((ticks % 2400U) == 0U) { /* Guard UFS GPT every 60s instead of stalling DVFS every 10s */
+        elapsed_ms_gpt += low_pwr ? 2000U : 25U;
+        if (elapsed_ms_gpt >= 60000U) { /* Guard UFS GPT every 60s of wall time */
+            elapsed_ms_gpt = 0U;
             perf_repair_ufs_gpt_headers("TICK");
         }
-        if (!ext->started || __atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0) {
+        if (!ext->started) {
             continue;
         }
+        if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0) {
+            /* Keep EPSS parked at minimum level 0 while display is off / standby */
+            for (uint32_t d = 0; d < 4U; d++) {
+                if (ext->lut_count[d] > 0U && ext->current_level[d] != 0U) {
+                    vote_epss_level(ext, d, 0U);
+                }
+            }
+            continue;
+        }
+        ticks++;
         ULONG prev_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
         /* Poll 14 CPU thermal zones every 100 ms when hot (>=80C or cooling active), else every 500 ms */
         ULONG therm_mod = (ext->max_temp_mc >= 80000 || prev_cool > 0U) ? 4U : 20U;
@@ -867,11 +904,37 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
                 ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
             }
             /* Restore EPSS respecting active mainline step_wise cooling state on wake */
-            {
+            if (__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) == 0) {
+                ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
+                apply_epss_pct(ext, u_pct);
+                KeSetEvent(&ext->wake_ev, 0, FALSE);
+            }
+            log_sleep_snapshot(ext, "EXIT");
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    PERF_EXT *ext = (PERF_EXT *)Context;
+    if (!ext || !ext->started || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG dispState = *(const ULONG *)Value; /* 0 = Off, 1 = On, 2 = Dimmed */
+    if (dispState == 0U) {
+        if (__atomic_exchange_n(&ext->display_off, 1, __ATOMIC_ACQ_REL) == 0) {
+            for (uint32_t d = 0; d < 4U; d++) {
+                if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
+            }
+            log_sleep_snapshot(ext, "DISP_OFF");
+        }
+    } else {
+        if (__atomic_exchange_n(&ext->display_off, 0, __ATOMIC_ACQ_REL) != 0) {
+            if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) == 0) {
                 ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
                 apply_epss_pct(ext, u_pct);
             }
-            log_sleep_snapshot(ext, "EXIT");
+            KeSetEvent(&ext->wake_ev, 0, FALSE);
+            log_sleep_snapshot(ext, "DISP_ON");
         }
     }
     return STATUS_SUCCESS;
@@ -882,11 +945,13 @@ static void perf_cleanup_hw(PERF_EXT *ext) {
     ext->started = FALSE;
     if (ext->thermal_thread) {
         KeSetEvent(&ext->stop_ev, 0, FALSE);
+        KeSetEvent(&ext->wake_ev, 0, FALSE);
         KeWaitForSingleObject(ext->thermal_thread, 0, 0, FALSE, NULL);
         ObDereferenceObject(ext->thermal_thread);
         ext->thermal_thread = NULL;
     }
-    if (ext->lpe_reg) { PoUnregisterPowerSettingCallback(ext->lpe_reg); ext->lpe_reg = NULL; }
+    if (ext->disp_reg) { PoUnregisterPowerSettingCallback(ext->disp_reg); ext->disp_reg = NULL; }
+    if (ext->lpe_reg)  { PoUnregisterPowerSettingCallback(ext->lpe_reg);  ext->lpe_reg  = NULL; }
     if (ext->rsc_va)   { MmUnmapIoSpace((PVOID)ext->rsc_va, SZ_APPS_RSC_DRV2); ext->rsc_va = NULL; }
     if (ext->pdc_va)   { MmUnmapIoSpace((PVOID)ext->pdc_va, SZ_PDC_DRV2); ext->pdc_va = NULL; }
     if (ext->stats_va) { MmUnmapIoSpace((PVOID)ext->stats_va, SZ_RPMH_STATS); ext->stats_va = NULL; }
@@ -957,7 +1022,9 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
                 ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
                 KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
+                KeInitializeEvent(&ext->wake_ev, 1 /*SynchronizationEvent*/, FALSE);
                 {
                     HANDLE hThread = NULL;
                     if (NT_SUCCESS(PsCreateSystemThread(&hThread, 0x001F03FFU /*THREAD_ALL_ACCESS*/, NULL, NULL, NULL, ThermalMonitorThread, ext))) {
@@ -969,6 +1036,7 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     }
                 }
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, LowPowerEpochCb, ext, &ext->lpe_reg);
+                (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, DisplayStateCb, ext, &ext->disp_reg);
                 (void)IoRegisterShutdownNotification(Dev);
                 sample_and_log(ext);
                 log_sleep_snapshot(ext, "BOOT");
