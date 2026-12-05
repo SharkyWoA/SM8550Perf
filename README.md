@@ -1,5 +1,8 @@
 # SM8550Perf
 
+> [!CAUTION]
+> **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
+
 Qualcomm SM8550 (Kailua) EPSS CPU DVFS scheduler, L3 interconnect scaling, and TSENS v2 thermal governor driver (`SM8550Perf.inf`, `src/SM8550Perf.c`, v2.2.0.0) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`).
 
 ## Highlights
