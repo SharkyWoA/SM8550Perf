@@ -15,6 +15,7 @@
  */
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
+#include "sm8550_tlmm.h"
 #include "winsheng_klog.h"
 
 #define EPSS_REG_ENABLE             0x0000U
@@ -183,6 +184,9 @@ typedef struct _PERF_EXT {
     ULONG          perf_ring_idx;
     ULONG          perf_ring_fill;
     BOOLEAN        wdt_armed;
+    volatile void *gicd_va;
+    uint32_t       msi_prev_pend;
+    volatile ULONG msi_heal_count;
 } PERF_EXT;
 
 /* Gunyah hypervisor hardware watchdog SMC ABI (matches UEFI-sheng BootResetCore.h).
@@ -203,6 +207,10 @@ static inline uint64_t gunyah_wdt_smc(uint64_t fn, uint64_t *out1) {
     if (out1) *out1 = x1;
     return x0;
 }
+
+#ifndef PERF_VERBOSE_LOG
+#define PERF_VERBOSE_LOG 0
+#endif
 
 static UNICODE_STRING g_DevName;
 static UNICODE_STRING g_SymLink;
@@ -802,6 +810,29 @@ static void perf_repair_ufs_gpt_headers(const char *tag) {
     __atomic_store_n(&g_GptLock, 0, __ATOMIC_RELEASE);
 }
 
+/* Guard SM8550 PCIe0 GIC_MSI_FRAME (0x17110000) SPIs 800..831 (WCN7850 Wi-Fi 7).
+ * Single 32-bit GICD word (reg index 25 = 800..831): 3 MMIO reads (<1 us) when healthy.
+ * If any enabled MSI SPI stays (en=1, pend=1, act=0) across 2 consecutive ticks (>=25 ms),
+ * heal that single edge-triggered SPI so WCN7850 REO/TX/MHI rings never wedge permanently. */
+static void guard_pcie0_msi_spis(PERF_EXT *ext) {
+    if (!ext || !ext->gicd_va) return;
+    const uint32_t reg = (800U >> 5) * 4U; /* 25 * 4 = 0x64 -> SPIs 800..831 */
+    uint32_t en   = mmio_read32(ext->gicd_va, 0x0100U + reg);
+    uint32_t pend = mmio_read32(ext->gicd_va, 0x0200U + reg);
+    uint32_t act  = mmio_read32(ext->gicd_va, 0x0300U + reg);
+    uint32_t cand = en & pend & ~act;
+    uint32_t stuck = cand & ext->msi_prev_pend;
+    if (stuck != 0U) {
+        for (uint32_t b = 0U; b < 32U; b++) {
+            if (stuck & (1U << b)) {
+                sm8550_gic_msi_heal_stuck(ext->gicd_va, 800U + b);
+                __atomic_fetch_add(&ext->msi_heal_count, 1U, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    ext->msi_prev_pend = cand & ~stuck;
+}
+
 static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PERF_EXT *ext = (PERF_EXT *)Context;
     LARGE_INTEGER interval_active, interval_idle;
@@ -829,6 +860,9 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         if (!ext->started) {
             continue;
         }
+        if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) == 0) {
+            guard_pcie0_msi_spis(ext);
+        }
         if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0 ||
             __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0) {
             /* Keep EPSS parked at minimum level 0 while display is off / standby */
@@ -852,9 +886,13 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         update_schedutil_epss(ext, u_pct);
 
         ULONG cur_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
+#if PERF_VERBOSE_LOG
         if ((cur_cool != prev_cool) || (ticks % 400U) == 0U) { /* Log on cooling change or every 10s */
             sample_and_log(ext);
         }
+#else
+        (void)cur_cool; (void)prev_cool;
+#endif
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -895,7 +933,9 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
             for (uint32_t d = 0; d < 4U; d++) {
                 if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
             }
+#if PERF_VERBOSE_LOG
             log_sleep_snapshot(ext, "ENTER");
+#endif
         }
     } else {
         if (__atomic_exchange_n(&ext->in_standby, 0, __ATOMIC_ACQ_REL) != 0) {
@@ -909,7 +949,9 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
                 apply_epss_pct(ext, u_pct);
                 KeSetEvent(&ext->wake_ev, 0, FALSE);
             }
+#if PERF_VERBOSE_LOG
             log_sleep_snapshot(ext, "EXIT");
+#endif
         }
     }
     return STATUS_SUCCESS;
@@ -925,7 +967,9 @@ static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG Value
             for (uint32_t d = 0; d < 4U; d++) {
                 if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
             }
+#if PERF_VERBOSE_LOG
             log_sleep_snapshot(ext, "DISP_OFF");
+#endif
         }
     } else {
         if (__atomic_exchange_n(&ext->display_off, 0, __ATOMIC_ACQ_REL) != 0) {
@@ -934,7 +978,9 @@ static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG Value
                 apply_epss_pct(ext, u_pct);
             }
             KeSetEvent(&ext->wake_ev, 0, FALSE);
+#if PERF_VERBOSE_LOG
             log_sleep_snapshot(ext, "DISP_ON");
+#endif
         }
     }
     return STATUS_SUCCESS;
@@ -955,6 +1001,7 @@ static void perf_cleanup_hw(PERF_EXT *ext) {
     if (ext->rsc_va)   { MmUnmapIoSpace((PVOID)ext->rsc_va, SZ_APPS_RSC_DRV2); ext->rsc_va = NULL; }
     if (ext->pdc_va)   { MmUnmapIoSpace((PVOID)ext->pdc_va, SZ_PDC_DRV2); ext->pdc_va = NULL; }
     if (ext->stats_va) { MmUnmapIoSpace((PVOID)ext->stats_va, SZ_RPMH_STATS); ext->stats_va = NULL; }
+    if (ext->gicd_va)  { MmUnmapIoSpace((PVOID)ext->gicd_va, SM8550_SZ_GICD); ext->gicd_va = NULL; }
     for (uint32_t i = 0; i < 4; i++) {
         if (ext->epss_va[i]) { MmUnmapIoSpace((PVOID)ext->epss_va[i], SM8550_SZ_EPSS_DOMAIN); ext->epss_va[i] = NULL; }
     }
@@ -1008,6 +1055,8 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     ext->pdc_va = MmMapIoSpace(pa, SZ_PDC_DRV2, MmNonCached);
                     pa.QuadPart = (LONGLONG)PA_APPS_RSC_DRV2;
                     ext->rsc_va = MmMapIoSpace(pa, SZ_APPS_RSC_DRV2, MmNonCached);
+                    pa.QuadPart = (LONGLONG)SM8550_PA_GICD;
+                    ext->gicd_va = MmMapIoSpace(pa, SM8550_SZ_GICD, MmNonCached);
                 }
                 discover_epss_luts(ext);
                 ext->user_ceiling_pct = 100U;
@@ -1079,7 +1128,9 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
         ULONG out_len = sl->Parameters.DeviceIoControl.OutputBufferLength;
         ULONG in_len  = sl->Parameters.DeviceIoControl.InputBufferLength;
         if (code == IOCTL_PERF_GET_STATUS && out_len >= sizeof(PERF_STATUS_OUT) && Irp->AssociatedIrp.SystemBuffer) {
+#if PERF_VERBOSE_LOG
             sample_and_log(ext);
+#endif
             PERF_STATUS_OUT *o = (PERF_STATUS_OUT *)Irp->AssociatedIrp.SystemBuffer;
             o->max_temp_mc = ext->max_temp_mc;
             o->thermal_zone = ext->thermal_zone;
@@ -1093,11 +1144,31 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
             PERF_SLEEP_OUT *o = (PERF_SLEEP_OUT *)Irp->AssociatedIrp.SystemBuffer;
             fill_sleep_out(ext, o);
             info = sizeof(PERF_SLEEP_OUT);
+#define IOCTL_PERF_GET_GIC_SPI      0x80002010UL
+
         } else if (code == IOCTL_PERF_SET_CEILING && in_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
             ULONG pct = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
             if (pct > 100U) pct = 100U;
             ext->user_ceiling_pct = pct;
             apply_epss_pct(ext, pct);
+        } else if (code == IOCTL_PERF_GET_GIC_SPI && in_len >= 8U && Irp->AssociatedIrp.SystemBuffer) {
+            uint32_t base_id = ((const uint32_t *)Irp->AssociatedIrp.SystemBuffer)[0];
+            uint32_t count   = ((const uint32_t *)Irp->AssociatedIrp.SystemBuffer)[1];
+            if (count > 64U) count = 64U;
+            if (out_len < count * sizeof(SM8550_GIC_SPI_INFO)) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else if (!ext->gicd_va) {
+                st = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                SM8550_GIC_SPI_INFO *arr = (SM8550_GIC_SPI_INFO *)Irp->AssociatedIrp.SystemBuffer;
+                for (uint32_t i = 0; i < count; i++) {
+                    (void)sm8550_gic_spi_info(ext->gicd_va, base_id + i, &arr[i]);
+                }
+                info = count * sizeof(SM8550_GIC_SPI_INFO);
+            }
+        } else if (code == 0x80002014UL && out_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
+            *(ULONG *)Irp->AssociatedIrp.SystemBuffer = __atomic_load_n(&ext->msi_heal_count, __ATOMIC_RELAXED);
+            info = sizeof(ULONG);
         } else if (out_len >= sizeof(LONG) && Irp->AssociatedIrp.SystemBuffer) {
             *(LONG *)Irp->AssociatedIrp.SystemBuffer = ext->max_temp_mc;
             info = sizeof(LONG);
