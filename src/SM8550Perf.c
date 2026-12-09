@@ -694,122 +694,6 @@ static void sample_and_log(PERF_EXT *ext) {
     klog_flush(&g_PerfLog, g_PerfLogPath);
 }
 
-static uint32_t gpt_crc32_ieee(const uint8_t *data, uint32_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
-    for (uint32_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (0xEDB88320U & mask);
-        }
-    }
-    return ~crc;
-}
-
-static uint32_t gpt_rd32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static uint64_t gpt_rd64(const uint8_t *p) {
-    return (uint64_t)gpt_rd32(p) | ((uint64_t)gpt_rd32(p + 4) << 32);
-}
-static void gpt_wr32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFF);
-    p[1] = (uint8_t)((v >> 8) & 0xFF);
-    p[2] = (uint8_t)((v >> 16) & 0xFF);
-    p[3] = (uint8_t)((v >> 24) & 0xFF);
-}
-static void gpt_wr64(uint8_t *p, uint64_t v) {
-    gpt_wr32(p, (uint32_t)(v & 0xFFFFFFFFU));
-    gpt_wr32(p + 4, (uint32_t)(v >> 32));
-}
-
-/* Guard against Windows 11 26H2 partmgr.sys bug on Xiaomi SM8550 4K-sector UFS LUN 0..5:
- * partmgr.sys rewrites Primary GPT Header PartitionEntryLBA from 2 -> 5 (LUN 0/1/2/3/5)
- * or 2 -> 3 (LUN 4) without moving the entries out of LBA 2, causing Qualcomm XBL to fail
- * Primary GPT CRC32 and drop into 05c6:9008 EDL on reboot.
- * Must be called at PASSIVE_LEVEL (boot, periodic tick, and IRP_MJ_SHUTDOWN). */
-__declspec(align(4096)) static uint8_t g_GptBuf[6U * 4096U];
-static volatile LONG g_GptLock = 0;
-
-static void perf_repair_ufs_gpt_headers(const char *tag) {
-    if (__atomic_exchange_n(&g_GptLock, 1, __ATOMIC_ACQ_REL) != 0) return;
-    uint8_t *buf = g_GptBuf;
-
-    uint32_t fixed = 0;
-    for (uint32_t idx = 0; idx < 6U; idx++) {
-        WCHAR path[40] = L"\\Device\\Harddisk0\\Partition0";
-        path[16] = (WCHAR)(L'0' + idx);
-        UNICODE_STRING uPath;
-        RtlInitUnicodeString(&uPath, path);
-        OBJECT_ATTRIBUTES oa;
-        oa.Length = sizeof(oa);
-        oa.RootDirectory = NULL;
-        oa.ObjectName = &uPath;
-        oa.Attributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE;
-        oa.SecurityDescriptor = NULL;
-        oa.SecurityQualityOfService = NULL;
-
-        HANDLE h = NULL;
-        IO_STATUS_BLOCK iosb;
-        iosb.Status = 0;
-        iosb.Information = 0;
-        NTSTATUS st = ZwCreateFile(
-            &h,
-            FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
-            &oa, &iosb, NULL,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
-            FILE_NO_INTERMEDIATE_BUFFERING | FILE_WRITE_THROUGH,
-            NULL, 0);
-        if (!NT_SUCCESS(st) || !h) continue;
-
-        LARGE_INTEGER off0;
-        off0.QuadPart = 0;
-        st = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, 6U * 4096U, &off0, NULL);
-        if (NT_SUCCESS(st) && iosb.Information >= 6U * 4096U) {
-            uint8_t *hdr = buf + 4096U;
-            if (hdr[0] == 'E' && hdr[1] == 'F' && hdr[2] == 'I' && hdr[3] == ' ' &&
-                hdr[4] == 'P' && hdr[5] == 'A' && hdr[6] == 'R' && hdr[7] == 'T') {
-                uint32_t hsz   = gpt_rd32(hdr + 12);
-                uint64_t pelba = gpt_rd64(hdr + 72);
-                uint32_t npe   = gpt_rd32(hdr + 80);
-                uint32_t pesz  = gpt_rd32(hdr + 84);
-                uint32_t pecrc = gpt_rd32(hdr + 88);
-                if (hsz == 92U && pesz == 128U && npe > 0U && npe <= 128U && (npe * pesz) <= 4U * 4096U) {
-                    if (pelba != 2ULL && gpt_crc32_ieee(buf + 2U * 4096U, npe * pesz) == pecrc) {
-                        gpt_wr64(hdr + 72, 2ULL);
-                        gpt_wr32(hdr + 16, 0U);
-                        uint32_t new_hcrc = gpt_crc32_ieee(hdr, 92U);
-                        gpt_wr32(hdr + 16, new_hcrc);
-                        LARGE_INTEGER off1;
-                        off1.QuadPart = 4096LL;
-                        if (NT_SUCCESS(ZwWriteFile(h, NULL, NULL, NULL, &iosb, hdr, 4096U, &off1, NULL))) {
-                            (void)ZwFlushBuffersFile(h, &iosb);
-                            fixed++;
-                            klog_str(&g_PerfLog, "[GPT-GUARD] ");
-                            klog_str(&g_PerfLog, tag);
-                            klog_str(&g_PerfLog, " Harddisk");
-                            klog_u32(&g_PerfLog, idx);
-                            klog_str(&g_PerfLog, " pelba ");
-                            klog_u32(&g_PerfLog, (uint32_t)pelba);
-                            klog_str(&g_PerfLog, "->2 hcrc=");
-                            klog_hex32(&g_PerfLog, new_hcrc);
-                            klog_str(&g_PerfLog, "\r\n");
-                        }
-                    }
-                }
-            }
-        }
-        ZwClose(h);
-    }
-    if (fixed > 0U) {
-        klog_flush(&g_PerfLog, g_PerfLogPath);
-    }
-    __atomic_store_n(&g_GptLock, 0, __ATOMIC_RELEASE);
-}
-
 /* Guard SM8550 PCIe0 GIC_MSI_FRAME (0x17110000) SPIs 800..831 (WCN7850 Wi-Fi 7).
  * Single 32-bit GICD word (reg index 25 = 800..831): 3 MMIO reads (<1 us) when healthy.
  * If any enabled MSI SPI stays (en=1, pend=1, act=0) across 2 consecutive ticks (>=25 ms),
@@ -839,10 +723,7 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     interval_active.QuadPart = -250000LL;   /* 25 ms fast schedutil tick while display is ON */
     interval_idle.QuadPart   = -20000000LL; /* 2000 ms low-wake tick while display is OFF / standby (98.75% fewer wakeups) */
     uint32_t ticks = 0;
-    uint32_t elapsed_ms_gpt = 0;
     PVOID wait_objs[2] = { &ext->stop_ev, &ext->wake_ev };
-
-    perf_repair_ufs_gpt_headers("BOOT");
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
         BOOLEAN low_pwr = (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0 ||
@@ -851,11 +732,6 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         NTSTATUS wt = KeWaitForMultipleObjects(2U, wait_objs, 1U /*WaitAny*/, 0, 0, FALSE, cur_iv, NULL);
         if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) {
             break;
-        }
-        elapsed_ms_gpt += low_pwr ? 2000U : 25U;
-        if (elapsed_ms_gpt >= 60000U) { /* Guard UFS GPT every 60s of wall time */
-            elapsed_ms_gpt = 0U;
-            perf_repair_ufs_gpt_headers("TICK");
         }
         if (!ext->started) {
             continue;
@@ -1086,7 +962,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 }
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, LowPowerEpochCb, ext, &ext->lpe_reg);
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, DisplayStateCb, ext, &ext->disp_reg);
-                (void)IoRegisterShutdownNotification(Dev);
                 sample_and_log(ext);
                 log_sleep_snapshot(ext, "BOOT");
             }
@@ -1097,7 +972,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
         return st;
     }
     if (minor == IRP_MN_REMOVE_DEVICE) {
-        IoUnregisterShutdownNotification(Dev);
         perf_cleanup_hw(ext);
         IoDeleteSymbolicLink(&g_SymLink);
         PDEVICE_OBJECT lower = ext->lower_dev;
@@ -1199,15 +1073,6 @@ static NTSTATUS PerfAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physic
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS PerfShutdown(PDEVICE_OBJECT Dev, PIRP Irp) {
-    (void)Dev;
-    perf_repair_ufs_gpt_headers("SHUTDOWN");
-    Irp->IoStatus.Status = STATUS_SUCCESS;
-    Irp->IoStatus.Information = 0;
-    IoCompleteRequest(Irp, IO_NO_INCREMENT);
-    return STATUS_SUCCESS;
-}
-
 static VOID PerfUnload(PDRIVER_OBJECT DriverObject) { (void)DriverObject; }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
@@ -1215,7 +1080,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->DriverUnload = PerfUnload;
     DriverObject->DriverExtension->AddDevice = PerfAddDevice;
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++) DriverObject->MajorFunction[i] = PerfDispatch;
-    DriverObject->MajorFunction[IRP_MJ_SHUTDOWN] = PerfShutdown;
     DriverObject->MajorFunction[IRP_MJ_POWER] = PerfPower;
     DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] = PerfSysCtrl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = PerfPnp;
