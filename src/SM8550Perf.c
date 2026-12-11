@@ -114,13 +114,7 @@ typedef struct _PERF_SLEEP_OUT {
     uint32_t rsc_solver_cfg;
 } PERF_SLEEP_OUT;
 
-/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} */
-static const uint8_t kGuidLowPowerEpoch[16] = {
-    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
-    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
-};
-
-/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=off/standby, 1=on, 2=dim) */
 static const uint8_t kGuidConsoleDisplayState[16] = {
     0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
     0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
@@ -792,14 +786,15 @@ static void log_sleep_snapshot(PERF_EXT *ext, const char *tag) {
     klog_flush(&g_SleepLog, g_SleepLogPath);
 }
 
-static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
     PERF_EXT *ext = (PERF_EXT *)Context;
     if (!ext || !ext->started || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    ULONG entering = *(const ULONG *)Value;
+    ULONG dispState = *(const ULONG *)Value; /* 0 = Off (all console displays off / Modern Standby), 1 = On, 2 = Dimmed */
     LARGE_INTEGER freq;
     LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
-    if (entering) {
+    if (dispState == 0U) {
+        __atomic_store_n(&ext->display_off, 1, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&ext->in_standby, 1, __ATOMIC_ACQ_REL) == 0) {
             ext->standby_entries++;
             ext->standby_enter_qpc = now.QuadPart;
@@ -808,7 +803,7 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
             ext->enter_aosd = snap.aosd_count;
             ext->enter_cxsd = snap.cxsd_count;
             ext->enter_ddr  = snap.ddr_count;
-            /* Drop EPSS floors to minimum (level 0) during Modern Standby */
+            /* Drop EPSS floors to minimum (level 0) while all displays are off / Modern Standby */
             for (uint32_t d = 0; d < 4U; d++) {
                 if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
             }
@@ -817,48 +812,18 @@ static NTSTATUS LowPowerEpochCb(const void *SettingGuid, PVOID Value, ULONG Valu
 #endif
         }
     } else {
+        __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&ext->in_standby, 0, __ATOMIC_ACQ_REL) != 0) {
             ext->standby_exits++;
             if (freq.QuadPart > 0 && now.QuadPart >= ext->standby_enter_qpc) {
                 ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
             }
             /* Restore EPSS respecting active mainline step_wise cooling state on wake */
-            if (__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) == 0) {
-                ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
-                apply_epss_pct(ext, u_pct);
-                KeSetEvent(&ext->wake_ev, 0, FALSE);
-            }
-#if PERF_VERBOSE_LOG
-            log_sleep_snapshot(ext, "EXIT");
-#endif
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
-    (void)SettingGuid;
-    PERF_EXT *ext = (PERF_EXT *)Context;
-    if (!ext || !ext->started || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    ULONG dispState = *(const ULONG *)Value; /* 0 = Off, 1 = On, 2 = Dimmed */
-    if (dispState == 0U) {
-        if (__atomic_exchange_n(&ext->display_off, 1, __ATOMIC_ACQ_REL) == 0) {
-            for (uint32_t d = 0; d < 4U; d++) {
-                if (ext->lut_count[d] > 0U) vote_epss_level(ext, d, 0U);
-            }
-#if PERF_VERBOSE_LOG
-            log_sleep_snapshot(ext, "DISP_OFF");
-#endif
-        }
-    } else {
-        if (__atomic_exchange_n(&ext->display_off, 0, __ATOMIC_ACQ_REL) != 0) {
-            if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) == 0) {
-                ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
-                apply_epss_pct(ext, u_pct);
-            }
+            ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
+            apply_epss_pct(ext, u_pct);
             KeSetEvent(&ext->wake_ev, 0, FALSE);
 #if PERF_VERBOSE_LOG
-            log_sleep_snapshot(ext, "DISP_ON");
+            log_sleep_snapshot(ext, "EXIT");
 #endif
         }
     }
@@ -963,7 +928,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         ZwClose(hThread);
                     }
                 }
-                (void)PoRegisterPowerSettingCallback(Dev, kGuidLowPowerEpoch, LowPowerEpochCb, ext, &ext->lpe_reg);
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, DisplayStateCb, ext, &ext->disp_reg);
                 sample_and_log(ext);
                 log_sleep_snapshot(ext, "BOOT");
