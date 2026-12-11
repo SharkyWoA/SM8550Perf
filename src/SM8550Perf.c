@@ -726,9 +726,12 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     PVOID wait_objs[2] = { &ext->stop_ev, &ext->wake_ev };
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
-        BOOLEAN low_pwr = (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0 ||
-                           __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0);
-        LARGE_INTEGER *cur_iv = low_pwr ? &interval_idle : &interval_active;
+        BOOLEAN in_s0ix = (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) != 0);
+        BOOLEAN disp_off = (__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) != 0);
+        /* In Modern Standby (in_standby=1), EPSS is already parked at level 0 and PCIe0 MSI
+         * guard is paused -> sleep infinitely (0 Hz wakeups) until wake_ev or stop_ev.
+         * While screen-off in active S0 (disp_off && !in_s0ix), keep 2s tick for PCIe0 MSI guard. */
+        LARGE_INTEGER *cur_iv = in_s0ix ? NULL : (disp_off ? &interval_idle : &interval_active);
         NTSTATUS wt = KeWaitForMultipleObjects(2U, wait_objs, 1U /*WaitAny*/, 0, 0, FALSE, cur_iv, NULL);
         if (wt == STATUS_SUCCESS || __atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) {
             break;
