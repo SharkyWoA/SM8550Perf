@@ -51,6 +51,8 @@
 #define IOCTL_PERF_GET_STATUS       0x80002000U
 #define IOCTL_PERF_SET_CEILING      0x80002004U
 #define IOCTL_PERF_GET_SLEEP_STATS  0x80002008U
+#define IOCTL_PERF_SET_PRIME_CAP    0x80002018U /* Input: ULONG cap_khz (0 = uncapped / 3.19 GHz) */
+#define IOCTL_PERF_GET_PRIME_CAP    0x8000201CU /* Output: ULONG cap_khz */
 
 #define SYS_INFO_PROC_PERF          8U
 #define SM8550_MAX_CPUS             8U
@@ -168,6 +170,7 @@ typedef struct _PERF_EXT {
     KEVENT         wake_ev;
     PVOID          thermal_thread;
     volatile ULONG user_ceiling_pct;
+    volatile ULONG prime_cap_khz;        /* Optional Prime (X3) ceiling in kHz; 0 = uncapped (max 3.19 GHz) */
     volatile ULONG applied_pct;
     ULONG          cluster_util[4];      /* L3, Silver(0-2), Gold(3-6), Prime(7) */
     ULONG          ema_khz[4];           /* asymmetric PELT-like target freq (fast attack, smooth decay) */
@@ -290,22 +293,31 @@ static BOOLEAN read_tsens_sensor_mc(volatile void *base, uint32_t s, LONG *out_m
     uint32_t r[3];
     int32_t picked = 0;
     BOOLEAN ok = FALSE;
-    for (uint32_t k = 0; k < 3U; k++) r[k] = mmio_read32(base, TSENS_TM_SN_STATUS(s));
-    for (uint32_t k = 0; k < 3U; k++) {
-        if (r[k] & TSENS_SENSOR_VALID_BIT) {
-            uint32_t f = r[k] & TSENS_TEMP_MASK;
-            picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
-            ok = TRUE;
-            break;
-        }
-    }
-    if (!ok) {
+    /* Fast path: read once and accept immediately when TSENS_SENSOR_VALID_BIT is set
+     * (avoids 2 extra non-cached MMIO reads per sensor when healthy). */
+    r[0] = mmio_read32(base, TSENS_TM_SN_STATUS(s));
+    if (r[0] & TSENS_SENSOR_VALID_BIT) {
+        uint32_t f = r[0] & TSENS_TEMP_MASK;
+        picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
+        ok = TRUE;
+    } else {
         for (uint32_t k = 1U; k < 3U; k++) {
-            if ((r[k] & TSENS_TEMP_MASK) == (r[k - 1U] & TSENS_TEMP_MASK)) {
+            r[k] = mmio_read32(base, TSENS_TM_SN_STATUS(s));
+            if (r[k] & TSENS_SENSOR_VALID_BIT) {
                 uint32_t f = r[k] & TSENS_TEMP_MASK;
                 picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
                 ok = TRUE;
                 break;
+            }
+        }
+        if (!ok) {
+            for (uint32_t k = 1U; k < 3U; k++) {
+                if ((r[k] & TSENS_TEMP_MASK) == (r[k - 1U] & TSENS_TEMP_MASK)) {
+                    uint32_t f = r[k] & TSENS_TEMP_MASK;
+                    picked = (f & 0x800U) ? ((int32_t)f - 0x1000) : (int32_t)f;
+                    ok = TRUE;
+                    break;
+                }
             }
         }
     }
@@ -343,6 +355,10 @@ static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN 
             return (nxt > upper) ? upper : nxt;
         }
         if (trend < 0) {
+            /* Never relax severe trip1 (>=95C) mitigation until temp drops below trip1-hyst. */
+            if (severe) {
+                return (cur_state > 0) ? cur_state : 1;
+            }
             LONG lo = (upper > 0) ? 1 : 0;
             LONG nxt = cur_state - 1;
             if (nxt < lo) nxt = lo;
@@ -372,6 +388,7 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
 
     LONG cpeak[4] = { 20000, 20000, 20000, 20000 };
     ULONG new_cool[4] = { 0, 0, 0, 0 };
+    BOOLEAN domain_seen[4] = { FALSE, FALSE, FALSE, FALSE };
     ULONG active_trip = 0U;
 
     for (uint32_t z = 0; z < CPU_THERMAL_ZONES; z++) {
@@ -380,6 +397,7 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
         if (!read_tsens_sensor_mc(ext->tsens_va[kCpuZones[z].tsens], kCpuZones[z].sensor, &cur)) {
             continue;
         }
+        domain_seen[d] = TRUE;
         if (cur > cpeak[d]) cpeak[d] = cur;
         if (cur > cpeak[0]) cpeak[0] = cur;
 
@@ -415,8 +433,10 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
 
     ext->cluster_cool_st[0] = 0U; /* L3 never thermally cooled independently */
     for (uint32_t d = 0; d < 4U; d++) {
-        ext->cluster_temp_mc[d] = cpeak[d];
-        if (d > 0U) ext->cluster_cool_st[d] = new_cool[d];
+        if (d == 0U || domain_seen[d]) {
+            ext->cluster_temp_mc[d] = cpeak[d];
+            if (d > 0U) ext->cluster_cool_st[d] = new_cool[d];
+        }
     }
     ext->thermal_zone = active_trip;
 
@@ -502,15 +522,34 @@ static void vote_l3_from_clusters(PERF_EXT *ext) {
     }
 }
 
+static ULONG compute_domain_max_idx(PERF_EXT *ext, uint32_t d, ULONG ceiling_pct) {
+    ULONG best = ext->best_non_turbo[d];
+    ULONG cool = ext->cluster_cool_st[d];
+    ULONG thermal_max_idx = (cool < best) ? (best - cool) : 0U;
+    ULONG user_max_idx = (best * ceiling_pct) / 100U;
+    ULONG max_idx = (thermal_max_idx < user_max_idx) ? thermal_max_idx : user_max_idx;
+    if (d == 3U) {
+        ULONG cap_khz = __atomic_load_n(&ext->prime_cap_khz, __ATOMIC_ACQUIRE);
+        if (cap_khz > 0U && ext->lut_count[3] > 0U) {
+            ULONG cap_idx = 0U;
+            for (ULONG i = 0U; i <= best && i < ext->lut_count[3]; i++) {
+                if (ext->lut_khz[3][i] <= cap_khz) {
+                    cap_idx = i;
+                } else {
+                    break;
+                }
+            }
+            if (cap_idx < max_idx) max_idx = cap_idx;
+        }
+    }
+    return max_idx;
+}
+
 static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
     if (pct > 100U) pct = 100U;
     for (uint32_t d = 1U; d < 4U; d++) {
         if (ext->lut_count[d] > 0U) {
-            ULONG best = ext->best_non_turbo[d];
-            ULONG cool = ext->cluster_cool_st[d];
-            ULONG thermal_max = (cool < best) ? (best - cool) : 0U;
-            ULONG idx = (best * pct) / 100U;
-            if (idx > thermal_max) idx = thermal_max;
+            ULONG idx = compute_domain_max_idx(ext, d, pct);
             vote_epss_level(ext, d, idx);
         }
     }
@@ -603,43 +642,44 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     for (uint32_t d = 1U; d < 4U; d++) {
         if (ext->lut_count[d] == 0U) continue;
         ULONG best = ext->best_non_turbo[d];
-        ULONG cool = ext->cluster_cool_st[d];
-        ULONG thermal_max_idx = (cool < best) ? (best - cool) : 0U;
-        ULONG user_max_idx = (best * ceiling_pct) / 100U;
-        ULONG max_idx = (thermal_max_idx < user_max_idx) ? thermal_max_idx : user_max_idx;
+        ULONG max_idx = compute_domain_max_idx(ext, d, ceiling_pct);
 
-        /* Read settled EPSS_REG_DOMAIN_STATE BEFORE voting the next level (accurate LMh reading!) */
         ULONG cur_khz = ext->lut_khz[d][ext->current_level[d]];
+#if PERF_VERBOSE_LOG
         if (ext->epss_va[d]) {
             ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU;
             ext->lmh_hw_khz[d] = lval * EPSS_XO_KHZ;
         }
+#endif
 
         /* Mainline Linux frequency-invariant schedutil:
          *   effective_util = (cur_khz / max_khz) * raw_busy  =>  next_khz = cur_khz * raw_busy * 1.25.
-         * Fast ramp-up when saturated (>=80% busy or 25ms burst >=85%) so 120 Hz UI never lags;
-         * smooth exponential decay (~150 ms) on down-step to eliminate 2803<->499 MHz bang-bang! */
+         * Clamp BOTH next_khz and existing ema_khz to cap_khz BEFORE smoothing so 75-89% step_up
+         * (cur_khz * 1.75) never overshoots past max_khz (e.g. 5.58 GHz on X3) and delays downclocking! */
         ULONG max_khz = ext->lut_khz[d][best];
+        ULONG cap_khz = ext->lut_khz[d][max_idx];
         ULONG raw_u = ext->cluster_util[d];
         ULONG eff_u = (cl_burst[d] > raw_u && cl_burst[d] >= 75U) ? cl_burst[d] : raw_u;
         ULONG next_khz = (ULONG)(((uint64_t)cur_khz * (uint64_t)eff_u * 125ULL) / 10000ULL);
         if (eff_u >= 90U) {
-            next_khz = max_khz;
+            next_khz = cap_khz;
         } else if (eff_u >= 75U) {
             ULONG step_up = (ULONG)(((uint64_t)cur_khz * 175ULL) / 100ULL);
             ULONG mid = max_khz / 2U;
             if (step_up < mid) step_up = mid;
             if (next_khz < step_up) next_khz = step_up;
         }
+        if (next_khz > cap_khz) next_khz = cap_khz;
+        if (ext->ema_khz[d] > cap_khz) ext->ema_khz[d] = cap_khz;
 
         if (next_khz >= ext->ema_khz[d]) {
-            ext->ema_khz[d] = next_khz; /* Instant upward attack */
+            ext->ema_khz[d] = next_khz; /* Instant upward attack (bounded by cap_khz) */
         } else {
             ext->ema_khz[d] = (ext->ema_khz[d] * 3U + next_khz) / 4U; /* Smooth PELT-like decay */
         }
 
         ULONG target_idx = 0U;
-        for (ULONG i = 0U; i <= best && i < ext->lut_count[d]; i++) {
+        for (ULONG i = 0U; i <= max_idx && i < ext->lut_count[d]; i++) {
             target_idx = i;
             if (ext->lut_khz[d][i] >= ext->ema_khz[d]) break;
         }
@@ -989,9 +1029,24 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
 
         } else if (code == IOCTL_PERF_SET_CEILING && in_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
             ULONG pct = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
+            if (pct < 1U) pct = 1U;
             if (pct > 100U) pct = 100U;
-            ext->user_ceiling_pct = pct;
-            apply_epss_pct(ext, pct);
+            __atomic_store_n(&ext->user_ceiling_pct, pct, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) == 0 &&
+                __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) == 0) {
+                KeSetEvent(&ext->wake_ev, 0, FALSE);
+            }
+        } else if (code == IOCTL_PERF_SET_PRIME_CAP && in_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
+            ULONG cap_khz = *(ULONG *)Irp->AssociatedIrp.SystemBuffer;
+            if (cap_khz > 0U && cap_khz < 595200U) cap_khz = 595200U;
+            __atomic_store_n(&ext->prime_cap_khz, cap_khz, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) == 0 &&
+                __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) == 0) {
+                KeSetEvent(&ext->wake_ev, 0, FALSE);
+            }
+        } else if (code == IOCTL_PERF_GET_PRIME_CAP && out_len >= sizeof(ULONG) && Irp->AssociatedIrp.SystemBuffer) {
+            *(ULONG *)Irp->AssociatedIrp.SystemBuffer = __atomic_load_n(&ext->prime_cap_khz, __ATOMIC_ACQUIRE);
+            info = sizeof(ULONG);
         } else if (code == IOCTL_PERF_GET_GIC_SPI && in_len >= 8U && Irp->AssociatedIrp.SystemBuffer) {
             uint32_t base_id = ((const uint32_t *)Irp->AssociatedIrp.SystemBuffer)[0];
             uint32_t count   = ((const uint32_t *)Irp->AssociatedIrp.SystemBuffer)[1];
