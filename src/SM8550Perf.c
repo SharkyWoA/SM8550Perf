@@ -7,7 +7,7 @@
  *   - EPSS L3/Clusters: 0x17D90000..0x17D93000 (enable=0x00, LUT=0x100, vote=0x90/0x320)
  *   - TSENS0..2:        0x0C271000..0x0C273000 (read-only status @ 0xA0+4*n)
  *   - RPMh Sleep Stats: 0x0C3F0000 (+0x48 = aosd, +0x68 = cxsd, +0x88 = ddr; 32B records)
- *   - PDC v3.2:         0x0B220000 (IRQ_CFG @ 0x0110 + 4*n, bit3=IRQ_ENABLE, bit5=GPIO_STS)
+ *   - PDC v3.0/v3.2:    0x0B220000 (v3.0 IRQ_ENABLE_BANK @ 0x0010+4*b; v3.2 IRQ_CFG @ 0x0110+4*n bit3)
  *   - APPS RSC DRV2:    0x17A20000 (tcs-offset=0xD00, DRV_SOLVER_CONFIG @ 0x04)
  *   - Modern Standby:   PoRegisterPowerSettingCallback(GUID_LOW_POWER_EPOCH) drops EPSS
  *                       floors during S0ix DRIPS, audits PDC wake sources, and logs
@@ -19,6 +19,7 @@
 #include "winsheng_klog.h"
 #include "sm8550_thermal_policy.h"
 #include "sm8550_thermal_nt.h"
+#include "sm8550_pdc.h"
 
 #define EPSS_REG_ENABLE             0x0000U
 #define EPSS_REG_DOMAIN_STATE       0x0020U
@@ -42,9 +43,6 @@
 
 #define PA_PDC_DRV2                 0x0B220000ULL
 #define SZ_PDC_DRV2                 0x2000U
-#define PDC_VERSION_REG             0x1000U
-#define PDC_IRQ_CFG_BASE            0x0110U
-#define PDC_NUM_AUDIT_PINS          143U
 
 #define PA_APPS_RSC_DRV2            0x17A20000ULL
 #define SZ_APPS_RSC_DRV2            0x3000U
@@ -135,7 +133,7 @@ typedef struct _PERF_EXT {
     volatile void *epss_va[4];   /* L3, Silver, Gold, Prime */
     volatile void *tsens_va[3];  /* TSENS0, TSENS1, TSENS2 */
     volatile void *stats_va;     /* 0x0C3F0000 RPMh sleep stats */
-    volatile void *pdc_va;       /* 0x0B220000 PDC v3.2 */
+    volatile void *pdc_va;       /* 0x0B220000 PDC (v3.0 on SM8550, v3.2+ supported) */
     volatile void *rsc_va;       /* 0x17A20000 apps_rsc DRV2 */
     PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback(GUID_LOW_POWER_EPOCH) handle */
     PVOID          disp_reg;     /* PoRegisterPowerSettingCallback(GUID_CONSOLE_DISPLAY_STATE) handle */
@@ -233,7 +231,11 @@ static void read_rpmh_rec(volatile void *base, uint32_t idx, SLEEP_STAT_REC *out
     out->accumulated = lo | (hi << 32);
 }
 
-static void fill_sleep_out(PERF_EXT *ext, PERF_SLEEP_OUT *o) {
+static uint32_t perf_pdc_read32(volatile void *ctx, uint32_t off) {
+    return mmio_read32(ctx, off);
+}
+
+static void fill_sleep_out_ex(PERF_EXT *ext, PERF_SLEEP_OUT *o, PDC_AUDIT_INFO *pdc_out) {
     for (size_t i = 0; i < sizeof(*o); i++) ((uint8_t *)o)[i] = 0;
     SLEEP_STAT_REC r[3];
     for (uint32_t i = 0; i < 3U; i++) read_rpmh_rec(ext->stats_va, i, &r[i]);
@@ -244,19 +246,24 @@ static void fill_sleep_out(PERF_EXT *ext, PERF_SLEEP_OUT *o) {
     o->standby_exits   = ext->standby_exits;
     o->last_standby_ms = ext->last_standby_ms;
     o->in_standby      = (uint32_t)__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE);
-    if (ext->pdc_va) {
-        o->pdc_version  = mmio_read32(ext->pdc_va, PDC_VERSION_REG);
-        o->pdc_pin1_cfg = mmio_read32(ext->pdc_va, PDC_IRQ_CFG_BASE + 4U * 1U);
-        uint32_t en_cnt = 0;
-        for (uint32_t p = 0; p < PDC_NUM_AUDIT_PINS; p++) {
-            uint32_t cfg = mmio_read32(ext->pdc_va, PDC_IRQ_CFG_BASE + 4U * p);
-            if (cfg & (1U << 3)) en_cnt++;
-        }
-        o->pdc_enabled_count = en_cnt;
+    PDC_AUDIT_INFO pdc;
+    if (pdc_audit_read(ext->pdc_va, perf_pdc_read32, PDC_NUM_AUDIT_PINS, &pdc)) {
+        o->pdc_version       = pdc.version;
+        o->pdc_enabled_count = pdc.enabled_count;
+        o->pdc_pin1_cfg      = pdc.pin1_cfg;
+    } else if (ext->pdc_va) {
+        o->pdc_version = pdc.version;
+    }
+    if (pdc_out) {
+        *pdc_out = pdc;
     }
     if (ext->rsc_va) {
         o->rsc_solver_cfg = mmio_read32(ext->rsc_va, RSC_DRV_SOLVER_CONFIG);
     }
+}
+
+static void fill_sleep_out(PERF_EXT *ext, PERF_SLEEP_OUT *o) {
+    fill_sleep_out_ex(ext, o, NULL);
 }
 
 static void discover_epss_luts(PERF_EXT *ext) {
@@ -761,14 +768,24 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
 
 static void log_sleep_snapshot(PERF_EXT *ext, const char *tag) {
     PERF_SLEEP_OUT o;
-    fill_sleep_out(ext, &o);
+    PDC_AUDIT_INFO pdc;
+    fill_sleep_out_ex(ext, &o, &pdc);
     klog_str(&g_SleepLog, "[S0ix] ");
     klog_str(&g_SleepLog, tag);
     klog_str(&g_SleepLog, " aosd="); klog_u32(&g_SleepLog, o.aosd_count);
     klog_str(&g_SleepLog, " cxsd="); klog_u32(&g_SleepLog, o.cxsd_count);
     klog_str(&g_SleepLog, " ddr=");  klog_u32(&g_SleepLog, o.ddr_count);
-    klog_str(&g_SleepLog, " pdc_en="); klog_u32(&g_SleepLog, o.pdc_enabled_count);
-    klog_str(&g_SleepLog, " pin1="); klog_hex32(&g_SleepLog, o.pdc_pin1_cfg);
+    if (pdc.valid) {
+        klog_str(&g_SleepLog, " pdc_ver="); klog_hex32(&g_SleepLog, o.pdc_version);
+        klog_str(&g_SleepLog, " pdc_en=");  klog_u32(&g_SleepLog, o.pdc_enabled_count);
+        klog_str(&g_SleepLog, " pin1=");    klog_hex32(&g_SleepLog, o.pdc_pin1_cfg);
+        if (o.pdc_version < PDC_VERSION_3_2) {
+            klog_str(&g_SleepLog, " en0="); klog_hex32(&g_SleepLog, pdc.enable_bank0);
+        }
+        klog_str(&g_SleepLog, " pin1_en="); klog_u32(&g_SleepLog, pdc.pin1_enabled);
+    } else {
+        klog_str(&g_SleepLog, " pdc=invalid("); klog_hex32(&g_SleepLog, o.pdc_version); klog_str(&g_SleepLog, ")");
+    }
     klog_str(&g_SleepLog, " rsc="); klog_hex32(&g_SleepLog, o.rsc_solver_cfg);
     klog_str(&g_SleepLog, " last_ms="); klog_u32(&g_SleepLog, o.last_standby_ms);
     klog_str(&g_SleepLog, "\r\n");
