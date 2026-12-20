@@ -17,6 +17,8 @@
 #include "sm8550_mmio.h"
 #include "sm8550_tlmm.h"
 #include "winsheng_klog.h"
+#include "sm8550_thermal_policy.h"
+#include "sm8550_thermal_nt.h"
 
 #define EPSS_REG_ENABLE             0x0000U
 #define EPSS_REG_DOMAIN_STATE       0x0020U
@@ -53,6 +55,9 @@
 #define IOCTL_PERF_GET_SLEEP_STATS  0x80002008U
 #define IOCTL_PERF_SET_PRIME_CAP    0x80002018U /* Input: ULONG cap_khz (0 = uncapped / 3.19 GHz) */
 #define IOCTL_PERF_GET_PRIME_CAP    0x8000201CU /* Output: ULONG cap_khz */
+
+#define IOCTL_PERF_SET_THERMAL_PROFILE 0x80002020U /* Input: ULONG 0..2 */
+#define IOCTL_PERF_GET_THERMAL_PROFILE 0x80002024U /* Output: ULONG 0..2 */
 
 #define SYS_INFO_PROC_PERF          8U
 #define SM8550_MAX_CPUS             8U
@@ -123,19 +128,6 @@ static const uint8_t kGuidConsoleDisplayState[16] = {
 };
 
 #define CPU_THERMAL_ZONES           14U
-#define CPU_TRIP0_MC                90000
-#define CPU_TRIP1_MC                95000
-#define CPU_TRIP_HYST_MC            2000
-#define THERMAL_NO_TARGET           (-1)
-
-typedef struct _CPU_TZ_STATE {
-    LONG    prev_mc;
-    BOOLEAN init;
-    BOOLEAN trip0_active;
-    BOOLEAN trip1_active;
-    LONG    target0;
-    LONG    target1;
-} CPU_TZ_STATE;
 
 typedef struct _PERF_EXT {
     PDEVICE_OBJECT lower_dev;
@@ -148,7 +140,12 @@ typedef struct _PERF_EXT {
     PVOID          lpe_reg;      /* PoRegisterPowerSettingCallback(GUID_LOW_POWER_EPOCH) handle */
     PVOID          disp_reg;     /* PoRegisterPowerSettingCallback(GUID_CONSOLE_DISPLAY_STATE) handle */
     volatile LONG  max_temp_mc;
-    volatile ULONG thermal_zone; /* 0=normal, 1=trip0(90C) active, 2=trip1(95C) active */
+    volatile ULONG thermal_zone; /* 0=normal, 1=trip0, 2=trip1 */
+    volatile ULONG thermal_profile;
+    KEVENT         profile_lock; /* serialize PASSIVE_LEVEL writes and teardown */
+    PCALLBACK_OBJECT profile_pub;
+    PCALLBACK_OBJECT profile_req;
+    PVOID          profile_req_reg;
     ULONG          lut_count[4];
     ULONG          lut_khz[4][EPSS_MAX_LUT_ENTRIES];
     ULONG          best_non_turbo[4];
@@ -338,47 +335,12 @@ static LONG read_tsens_max_mc(volatile void *base) {
     return peak;
 }
 
-/* Mainline Linux drivers/thermal/gov_step_wise.c get_target_state() with smooth release
- * (steps down by -1 per interval below trip-hyst to prevent 84C<->95C sawtooth, and steps up
- * if pegged steady at trip1 >= 95C). */
-static LONG stepwise_get_target(LONG cur_state, LONG upper, LONG trend, BOOLEAN throttle, BOOLEAN severe, BOOLEAN initialized, LONG old_target) {
-    if (!initialized) {
-        if (throttle) {
-            LONG nxt = cur_state + 1;
-            return (nxt > upper) ? upper : nxt;
-        }
-        return THERMAL_NO_TARGET;
-    }
-    if (throttle) {
-        if (trend > 0 || (severe && trend == 0)) {
-            LONG nxt = cur_state + 1;
-            return (nxt > upper) ? upper : nxt;
-        }
-        if (trend < 0) {
-            /* Never relax severe trip1 (>=95C) mitigation until temp drops below trip1-hyst. */
-            if (severe) {
-                return (cur_state > 0) ? cur_state : 1;
-            }
-            LONG lo = (upper > 0) ? 1 : 0;
-            LONG nxt = cur_state - 1;
-            if (nxt < lo) nxt = lo;
-            if (nxt > upper) nxt = upper;
-            return nxt;
-        }
-    } else if (trend <= 0) {
-        if (cur_state > 1) return cur_state - 1;
-        return THERMAL_NO_TARGET;
-    }
-    return old_target;
-}
-
 /* Exact mainline Linux sm8550.dtsi 14 CPU thermal-zones + gov_step_wise.c:
  *   Zones 0..2:   cpu0..2-thermal            (TSENS1 1..3)  -> D1 Silver
  *   Zones 3..10:  cpu3..6-{top,bottom}       (TSENS0 5..12) -> D2 Gold/Gold+
  *   Zones 11..13: cpu7-{top,middle,bottom}   (TSENS0 13..15)-> D3 Prime
- *   Trips: trip0 = 90000 mC (hyst 2000), trip1 = 95000 mC (hyst 2000).
  *   D0 (epss_l3) is an interconnect, NOT a thermal cooling device in mainline sm8550.dtsi! */
-static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
+static LONG update_cluster_stepwise_thermal(PERF_EXT *ext, ULONG profile) {
     static const struct { uint8_t tsens; uint8_t sensor; uint8_t domain; } kCpuZones[CPU_THERMAL_ZONES] = {
         { 1,  1, 1 }, { 1,  2, 1 }, { 1,  3, 1 },                         /* cpu0..2 (Silver) */
         { 0,  5, 2 }, { 0,  6, 2 }, { 0,  7, 2 }, { 0,  8, 2 },           /* cpu3..4 top/bot (Gold) */
@@ -402,30 +364,10 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext) {
         if (cur > cpeak[0]) cpeak[0] = cur;
 
         CPU_TZ_STATE *st = &ext->cpu_tz[z];
-        LONG prev = st->init ? st->prev_mc : cur;
-        st->prev_mc = cur;
-
-        if (!st->trip0_active) {
-            if (cur >= CPU_TRIP0_MC) st->trip0_active = TRUE;
-        } else if (cur < (CPU_TRIP0_MC - CPU_TRIP_HYST_MC)) {
-            st->trip0_active = FALSE;
-        }
-        if (!st->trip1_active) {
-            if (cur >= CPU_TRIP1_MC) st->trip1_active = TRUE;
-        } else if (cur < (CPU_TRIP1_MC - CPU_TRIP_HYST_MC)) {
-            st->trip1_active = FALSE;
-        }
-
+        cpu_thermal_step(st, profile, cur, (int32_t)ext->cluster_cool_st[d],
+                         (int32_t)ext->best_non_turbo[d]);
         if (st->trip1_active && active_trip < 2U) active_trip = 2U;
         else if (st->trip0_active && active_trip < 1U) active_trip = 1U;
-
-        LONG upper = (LONG)ext->best_non_turbo[d];
-        LONG cur_st = (LONG)ext->cluster_cool_st[d];
-        LONG trend = (cur > prev) ? 1 : ((cur < prev) ? -1 : 0);
-
-        st->target0 = stepwise_get_target(cur_st, upper, trend, st->trip0_active, FALSE, st->init, st->target0);
-        st->target1 = stepwise_get_target(cur_st, upper, trend, st->trip1_active, st->trip1_active, st->init, st->target1);
-        st->init = TRUE;
 
         if (st->target0 > (LONG)new_cool[d]) new_cool[d] = (ULONG)st->target0;
         if (st->target1 > (LONG)new_cool[d]) new_cool[d] = (ULONG)st->target1;
@@ -695,7 +637,9 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
 }
 
 static void sample_and_log(PERF_EXT *ext) {
-    LONG peak = ext->max_temp_mc ? ext->max_temp_mc : update_cluster_stepwise_thermal(ext);
+    LONG peak = ext->max_temp_mc;
+    ULONG profile = __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE);
+    const CPU_THERMAL_PROFILE *p = cpu_thermal_profile(profile);
     ULONG zone = ext->thermal_zone;
 
     klog_str(&g_PerfLog, "[SM8550Perf] Tmax=");
@@ -706,6 +650,9 @@ static void sample_and_log(PERF_EXT *ext) {
     klog_u32(&g_PerfLog, ext->cluster_cool_st[3]);
     klog_str(&g_PerfLog, " z=");
     klog_u32(&g_PerfLog, zone);
+    klog_str(&g_PerfLog, " profile="); klog_u32(&g_PerfLog, profile);
+    klog_str(&g_PerfLog, " trips="); klog_u32(&g_PerfLog, p->trip0_mc / 1000);
+    klog_str(&g_PerfLog, "/"); klog_u32(&g_PerfLog, p->trip1_mc / 1000);
     for (uint32_t d = 0; d < 4U; d++) {
         klog_str(&g_PerfLog, " D");
         klog_u32(&g_PerfLog, d);
@@ -757,6 +704,7 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
     interval_active.QuadPart = -250000LL;   /* 25 ms fast schedutil tick while display is ON */
     interval_idle.QuadPart   = -20000000LL; /* 2000 ms low-wake tick while display is OFF / standby (98.75% fewer wakeups) */
     uint32_t ticks = 0;
+    ULONG sampled_profile = 0U;
     PVOID wait_objs[2] = { &ext->stop_ev, &ext->wake_ev };
 
     while (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0) {
@@ -790,9 +738,10 @@ static VOID NTAPI ThermalMonitorThread(PVOID Context) {
         ULONG prev_cool = ext->cluster_cool_st[1] + ext->cluster_cool_st[2] + ext->cluster_cool_st[3];
         /* Poll 14 CPU thermal zones every 100 ms when hot (>=80C or cooling active), else every 500 ms */
         ULONG therm_mod = (ext->max_temp_mc >= 80000 || prev_cool > 0U) ? 4U : 20U;
-        if ((ticks % therm_mod) == 1U) {
-            LONG peak = update_cluster_stepwise_thermal(ext);
-            ext->max_temp_mc = peak;
+        ULONG profile = __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE);
+        if (profile != sampled_profile || (ticks % therm_mod) == 1U) {
+            ext->max_temp_mc = update_cluster_stepwise_thermal(ext, profile);
+            sampled_profile = profile;
         }
 
         ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
@@ -870,9 +819,129 @@ static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG Value
     return STATUS_SUCCESS;
 }
 
+static void profile_log_error(const char *operation, NTSTATUS status) {
+    static WINSHENG_KLOG log;
+    klog_str(&log, "[SM8550Perf] ThermalProfile ");
+    klog_str(&log, operation);
+    klog_str(&log, " failed status=");
+    klog_hex32(&log, (uint32_t)status);
+    klog_str(&log, "\r\n");
+    klog_flush(&log, g_PerfLogPath);
+}
+
+/* Use a kernel handle even when SET runs in the control center's process. */
+static NTSTATUS profile_registry(BOOLEAN write, ULONG *profile) {
+    UNICODE_STRING path, name;
+    OBJECT_ATTRIBUTES oa = { sizeof(oa), NULL, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL };
+    HANDLE key = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SM8550Perf\\Parameters");
+    RtlInitUnicodeString(&name, L"ThermalProfile");
+    NTSTATUS st = write ? ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, 0, NULL)
+                        : ZwOpenKey(&key, KEY_QUERY_VALUE, &oa);
+    if (!NT_SUCCESS(st)) return st;
+
+    if (write) {
+        st = ZwSetValueKey(key, &name, 0, REG_DWORD, profile, sizeof(*profile));
+    } else {
+        struct { ULONG title_index, type, data_length, data; } value;
+        ULONG length;
+        st = ZwQueryValueKey(key, &name, 2U /* KeyValuePartialInformation */, &value, sizeof(value), &length);
+        if (NT_SUCCESS(st)) {
+            if (length != sizeof(value) || value.type != REG_DWORD ||
+                value.data_length != sizeof(ULONG) || value.data > 2U) {
+                st = STATUS_INVALID_PARAMETER;
+            } else {
+                *profile = value.data;
+            }
+        }
+    }
+    ZwClose(key);
+    return st;
+}
+
+static void profile_publish(PERF_EXT *ext) {
+    if (!ext->profile_pub) return;
+    /* A simultaneous SET may finish notifying while a resync is in flight.
+     * Re-send the latest value if that happened, without blocking the callback. */
+    ULONG profile;
+    do {
+        profile = __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE);
+        ExNotifyCallback(ext->profile_pub, (PVOID)(ULONG_PTR)(0x54480000U | profile), NULL);
+    } while (profile != __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE));
+}
+
+static VOID NTAPI profile_request(PVOID context, PVOID arg1, PVOID arg2) {
+    (void)arg2;
+    if ((ULONG_PTR)arg1 == 0x54485251U) profile_publish((PERF_EXT *)context);
+}
+
+static void profile_start(PERF_EXT *ext) {
+    ULONG profile = 0U;
+    NTSTATUS st = profile_registry(FALSE, &profile);
+    if (!NT_SUCCESS(st)) profile_log_error("read (using Conservative)", st);
+    __atomic_store_n(&ext->thermal_profile, profile, __ATOMIC_RELEASE);
+
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa = { sizeof(oa), NULL, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL };
+    RtlInitUnicodeString(&name, L"\\Callback\\WinShengThermalProfile");
+    st = ExCreateCallback(&ext->profile_pub, &oa, TRUE, TRUE);
+    if (!NT_SUCCESS(st)) {
+        profile_log_error("publisher", st);
+        return;
+    }
+    RtlInitUnicodeString(&name, L"\\Callback\\WinShengThermalProfileReq");
+    st = ExCreateCallback(&ext->profile_req, &oa, TRUE, TRUE);
+    if (NT_SUCCESS(st)) {
+        ext->profile_req_reg = ExRegisterCallback(ext->profile_req, profile_request, ext);
+        if (!ext->profile_req_reg) st = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!NT_SUCCESS(st)) profile_log_error("resync registration", st);
+    profile_publish(ext); /* GPU may already be listening. */
+}
+
+static NTSTATUS profile_set(PERF_EXT *ext, ULONG profile) {
+    if (profile > 2U) return STATUS_INVALID_PARAMETER;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    KeWaitForSingleObject(&ext->profile_lock, 0, 0, FALSE, NULL);
+    NTSTATUS st = STATUS_INVALID_DEVICE_STATE;
+    if (ext->started && !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) {
+        st = profile_registry(TRUE, &profile);
+        if (!NT_SUCCESS(st)) {
+            profile_log_error("write", st);
+        } else if (__atomic_exchange_n(&ext->thermal_profile, profile, __ATOMIC_ACQ_REL) != profile) {
+            if (!__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE)) {
+                KeSetEvent(&ext->wake_ev, 0, FALSE);
+            }
+            profile_publish(ext);
+        }
+    }
+    KeSetEvent(&ext->profile_lock, 0, FALSE);
+    return st;
+}
+
+static void profile_stop(PERF_EXT *ext) {
+    KeWaitForSingleObject(&ext->profile_lock, 0, 0, FALSE, NULL);
+    if (ext->profile_req_reg) {
+        ExUnregisterCallback(ext->profile_req_reg);
+        ext->profile_req_reg = NULL;
+    }
+    if (ext->profile_req) {
+        ObDereferenceObject(ext->profile_req);
+        ext->profile_req = NULL;
+    }
+    if (ext->profile_pub) {
+        ObDereferenceObject(ext->profile_pub);
+        ext->profile_pub = NULL;
+    }
+    KeSetEvent(&ext->profile_lock, 0, FALSE);
+}
+
 static void perf_cleanup_hw(PERF_EXT *ext) {
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
     ext->started = FALSE;
+    profile_stop(ext);
     if (ext->thermal_thread) {
         KeSetEvent(&ext->stop_ev, 0, FALSE);
         KeSetEvent(&ext->wake_ev, 0, FALSE);
@@ -953,11 +1022,16 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         ext->wdt_armed = TRUE;
                     }
                 }
-                ext->started = TRUE;
                 __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
                 KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
                 KeInitializeEvent(&ext->wake_ev, 1 /*SynchronizationEvent*/, FALSE);
+                profile_start(ext);
+                /* Seed the boot log before handing the zone state to its sole writer. */
+                ext->max_temp_mc = update_cluster_stepwise_thermal(ext, ext->thermal_profile);
+                klog_str(&g_PerfLog, "[SM8550Perf] v2.3.4.0\r\n");
+                sample_and_log(ext);
+                ext->started = TRUE;
                 {
                     HANDLE hThread = NULL;
                     if (NT_SUCCESS(PsCreateSystemThread(&hThread, 0x001F03FFU /*THREAD_ALL_ACCESS*/, NULL, NULL, NULL, ThermalMonitorThread, ext))) {
@@ -969,7 +1043,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     }
                 }
                 (void)PoRegisterPowerSettingCallback(Dev, kGuidConsoleDisplayState, DisplayStateCb, ext, &ext->disp_reg);
-                sample_and_log(ext);
                 log_sleep_snapshot(ext, "BOOT");
             }
         }
@@ -1008,7 +1081,20 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
         ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
         ULONG out_len = sl->Parameters.DeviceIoControl.OutputBufferLength;
         ULONG in_len  = sl->Parameters.DeviceIoControl.InputBufferLength;
-        if (code == IOCTL_PERF_GET_STATUS && out_len >= sizeof(PERF_STATUS_OUT) && Irp->AssociatedIrp.SystemBuffer) {
+        if (code == IOCTL_PERF_SET_THERMAL_PROFILE) {
+            if (in_len < sizeof(ULONG) || !Irp->AssociatedIrp.SystemBuffer) {
+                st = STATUS_INVALID_PARAMETER;
+            } else {
+                st = profile_set(ext, *(const ULONG *)Irp->AssociatedIrp.SystemBuffer);
+            }
+        } else if (code == IOCTL_PERF_GET_THERMAL_PROFILE) {
+            if (out_len < sizeof(ULONG) || !Irp->AssociatedIrp.SystemBuffer) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                *(ULONG *)Irp->AssociatedIrp.SystemBuffer = __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE);
+                info = sizeof(ULONG);
+            }
+        } else if (code == IOCTL_PERF_GET_STATUS && out_len >= sizeof(PERF_STATUS_OUT) && Irp->AssociatedIrp.SystemBuffer) {
 #if PERF_VERBOSE_LOG
             sample_and_log(ext);
 #endif
@@ -1086,6 +1172,7 @@ static NTSTATUS PerfAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physic
     if (!NT_SUCCESS(st)) return st;
     PERF_EXT *ext = (PERF_EXT *)fdo->DeviceExtension;
     for (size_t i = 0; i < sizeof(*ext); i++) ((uint8_t *)ext)[i] = 0;
+    KeInitializeEvent(&ext->profile_lock, 1 /*SynchronizationEvent*/, TRUE);
     ext->pdo = PhysicalDeviceObject;
     ext->lower_dev = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
     if (!ext->lower_dev) { IoDeleteDevice(fdo); return STATUS_UNSUCCESSFUL; }
