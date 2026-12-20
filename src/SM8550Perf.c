@@ -832,7 +832,14 @@ static void profile_log_error(const char *operation, NTSTATUS status) {
 /* Use a kernel handle even when SET runs in the control center's process. */
 static NTSTATUS profile_registry(BOOLEAN write, ULONG *profile) {
     UNICODE_STRING path, name;
-    OBJECT_ATTRIBUTES oa = { sizeof(oa), NULL, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL };
+    OBJECT_ATTRIBUTES oa = {
+        .Length = sizeof(oa),
+        .RootDirectory = NULL,
+        .ObjectName = &path,
+        .Attributes = OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        .SecurityDescriptor = NULL,
+        .SecurityQualityOfService = NULL
+    };
     HANDLE key = NULL;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
     RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SM8550Perf\\Parameters");
@@ -883,7 +890,14 @@ static void profile_start(PERF_EXT *ext) {
     __atomic_store_n(&ext->thermal_profile, profile, __ATOMIC_RELEASE);
 
     UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa = { sizeof(oa), NULL, &name, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL };
+    OBJECT_ATTRIBUTES oa = {
+        .Length = sizeof(oa),
+        .RootDirectory = NULL,
+        .ObjectName = &name,
+        .Attributes = OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+        .SecurityDescriptor = NULL,
+        .SecurityQualityOfService = NULL
+    };
     RtlInitUnicodeString(&name, L"\\Callback\\WinShengThermalProfile");
     st = ExCreateCallback(&ext->profile_pub, &oa, TRUE, TRUE);
     if (!NT_SUCCESS(st)) {
