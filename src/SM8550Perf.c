@@ -59,6 +59,15 @@
 #define IOCTL_PERF_SET_THERMAL_PROFILE 0x80002020U /* Input: ULONG 0..2 */
 #define IOCTL_PERF_GET_THERMAL_PROFILE 0x80002024U /* Output: ULONG 0..2 */
 
+/* Read-only, fixed-size cached telemetry. No MMIO in the caller's context. */
+#define IOCTL_PERF_GET_EPSS 0x80006020U
+typedef struct {
+    ULONG sequence, request_khz, readback_khz, domain_khz;
+    ULONG retries, mismatches, max_seen_khz, max_request_samples;
+} EPSS_OBSERVATION;
+typedef struct { ULONG version; EPSS_OBSERVATION cpu[3]; } EPSS_REPORT;
+_Static_assert(sizeof(EPSS_REPORT) == 100, "EPSS report v1");
+
 #define SYS_INFO_PROC_PERF          8U
 #define SM8550_MAX_CPUS             8U
 
@@ -148,10 +157,15 @@ typedef struct _PERF_EXT {
     PVOID          profile_req_reg;
     ULONG          lut_count[4];
     ULONG          lut_khz[4][EPSS_MAX_LUT_ENTRIES];
-    ULONG          best_non_turbo[4];
+    ULONG          best_requestable[4];
     BOOLEAN        per_core_dcvs[4];
     volatile ULONG current_level[4];
     ULONG          lmh_hw_khz[4];
+    KSPIN_LOCK     vote_lock;
+    EPSS_REPORT    report;
+    ULONG          pending_idx[4];
+    BOOLEAN        retried[4];
+    volatile LONG  reset_window;
     volatile ULONG standby_entries;
     volatile ULONG standby_exits;
     volatile ULONG last_standby_ms;
@@ -263,7 +277,7 @@ static void discover_epss_luts(PERF_EXT *ext) {
     for (uint32_t d = 0; d < 4; d++) {
         volatile void *base = ext->epss_va[d];
         ext->lut_count[d] = 0;
-        ext->best_non_turbo[d] = 0;
+        ext->best_requestable[d] = 0;
         ext->per_core_dcvs[d] = FALSE;
         if (!base) continue;
         if ((mmio_read32(base, EPSS_REG_ENABLE) & 1U) == 0U) continue;
@@ -278,10 +292,11 @@ static void discover_epss_luts(PERF_EXT *ext) {
             ext->lut_khz[d][i] = khz;
             ext->lut_count[d] = i + 1U;
             prev_khz = khz;
-            if (d > 0 && (((row >> 16) & 7U) == 1U)) continue;
+            /* Keep single-core boost rows in the software request range. The
+             * old filter made the X3 software ceiling stop at 2956.8 MHz. */
             if (khz >= best_khz) { best_khz = khz; best_idx = i; }
         }
-        ext->best_non_turbo[d] = best_idx;
+        ext->best_requestable[d] = best_idx;
     }
 }
 
@@ -365,7 +380,7 @@ static LONG update_cluster_stepwise_thermal(PERF_EXT *ext, ULONG profile) {
 
         CPU_TZ_STATE *st = &ext->cpu_tz[z];
         cpu_thermal_step(st, profile, cur, (int32_t)ext->cluster_cool_st[d],
-                         (int32_t)ext->best_non_turbo[d]);
+                         (int32_t)ext->best_requestable[d]);
         if (st->trip1_active && active_trip < 2U) active_trip = 2U;
         else if (st->trip0_active && active_trip < 1U) active_trip = 1U;
 
@@ -426,7 +441,7 @@ static ULONG mainline_l3_khz_for_cluster(uint32_t domain, ULONG cpu_khz) {
     return res;
 }
 
-static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
+static void write_epss_locked(PERF_EXT *ext, uint32_t domain, ULONG idx) {
     if (domain >= 4U || !ext->epss_va[domain] || ext->lut_count[domain] == 0U) return;
     if (idx >= ext->lut_count[domain]) idx = ext->lut_count[domain] - 1U;
     if (domain == 0U) {
@@ -444,6 +459,24 @@ static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
     ext->current_level[domain] = idx;
 }
 
+static BOOLEAN epss_active(PERF_EXT *ext) {
+    return !__atomic_load_n(&ext->in_standby, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE);
+}
+
+/* Serialize display transitions and the worker. A delayed tick cannot undo parking. */
+static void vote_epss_level(PERF_EXT *ext, uint32_t domain, ULONG idx) {
+    if (domain >= 4U) return;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->vote_lock);
+    if (idx == 0U || epss_active(ext)) {
+        write_epss_locked(ext, domain, idx);
+        ext->pending_idx[domain] = 0;
+        ext->retried[domain] = FALSE;
+    }
+    KeReleaseSpinLock(&ext->vote_lock, irql);
+}
+
 static void vote_l3_from_clusters(PERF_EXT *ext) {
     if (ext->lut_count[0] == 0U) return;
     ULONG req_l3_khz = 307200U;
@@ -453,7 +486,7 @@ static void vote_l3_from_clusters(PERF_EXT *ext) {
         ULONG need = mainline_l3_khz_for_cluster(d, cur_khz);
         if (need > req_l3_khz) req_l3_khz = need;
     }
-    ULONG best0 = ext->best_non_turbo[0];
+    ULONG best0 = ext->best_requestable[0];
     ULONG target0 = 0U;
     for (ULONG i = 0U; i <= best0 && i < ext->lut_count[0]; i++) {
         target0 = i;
@@ -465,7 +498,7 @@ static void vote_l3_from_clusters(PERF_EXT *ext) {
 }
 
 static ULONG compute_domain_max_idx(PERF_EXT *ext, uint32_t d, ULONG ceiling_pct) {
-    ULONG best = ext->best_non_turbo[d];
+    ULONG best = ext->best_requestable[d];
     ULONG cool = ext->cluster_cool_st[d];
     ULONG thermal_max_idx = (cool < best) ? (best - cool) : 0U;
     ULONG user_max_idx = (best * ceiling_pct) / 100U;
@@ -485,6 +518,51 @@ static ULONG compute_domain_max_idx(PERF_EXT *ext, uint32_t d, ULONG ceiling_pct
         }
     }
     return max_idx;
+}
+
+/* Sample the PREVIOUS request, not the one about to be written. As in
+ * qcom-cpufreq-hw.c, PERF_STATE is an index, DOMAIN_STATE[7:0] an XO
+ * multiplier. A low domain clock alone must NEVER cause a retry. */
+static void observe_epss(PERF_EXT *ext, ULONG d, ULONG target, ULONG busy) {
+    if (d < 1U || d > 3U || !ext->epss_va[d] || !ext->lut_count[d]) return;
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->vote_lock);
+    ULONG prev = ext->current_level[d];
+    if (epss_active(ext) && prev < ext->lut_count[d]) {
+        EPSS_OBSERVATION *o = &ext->report.cpu[d-1];
+        ULONG actual = mmio_read32(ext->epss_va[d], EPSS_REG_PERF_STATE);
+        ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xffU;
+        ULONG top = ext->best_requestable[d];  /* includes boost rows */
+        ULONG khz = lval * EPSS_XO_KHZ;
+        if (khz < ext->lut_khz[d][0] || khz > ext->lut_khz[d][top]) khz = 0U;
+        o->sequence++;
+        o->request_khz = ext->lut_khz[d][prev];
+        o->readback_khz = actual < ext->lut_count[d] ? ext->lut_khz[d][actual] : 0U;
+        ext->lmh_hw_khz[d] = o->domain_khz = khz;
+        if (prev == top && actual == top && khz) {
+            o->max_request_samples++;
+            if (khz > o->max_seen_khz) o->max_seen_khz = khz;
+        }
+        if (o->readback_khz && actual != prev) o->mismatches++;
+        ULONG profile = __atomic_load_n(&ext->thermal_profile, __ATOMIC_ACQUIRE);
+        /* Only one reissue per unchanged full-load vote. Reject invalid
+         * samples, cooling, cap changes and mismatches lasting one tick. */
+        if (prev == top && target == prev && actual < prev && khz &&
+            o->readback_khz && busy >= 90U && !ext->retried[d] &&
+            !ext->thermal_zone && ext->cluster_temp_mc[d] > 0 &&
+            ext->max_temp_mc > 0 && ext->max_temp_mc < cpu_thermal_profile(profile)->trip0_mc &&
+            prev == compute_domain_max_idx(ext, d, ext->user_ceiling_pct)) {
+            if (ext->pending_idx[d] == actual + 1U) {
+                write_epss_locked(ext, d, prev);
+                ext->retried[d] = TRUE;
+                o->retries++;
+            } else {
+                ext->pending_idx[d] = actual + 1U;
+            }
+        } else {
+            ext->pending_idx[d] = 0;
+        }
+    }
+    KeReleaseSpinLock(&ext->vote_lock, irql);
 }
 
 static void apply_epss_pct(PERF_EXT *ext, ULONG pct) {
@@ -514,11 +592,12 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
     ULONG ncpu = ret_len / sizeof(SYS_PROC_PERF_INFO);
     if (ncpu > SM8550_MAX_CPUS) ncpu = SM8550_MAX_CPUS;
 
+    if (__atomic_exchange_n(&ext->reset_window, 0, __ATOMIC_ACQ_REL)) ext->perf_ring_fill = 0U;
     if (ext->perf_ring_fill == 0U) {
         for (ULONG s = 0; s < 4U; s++) {
             for (ULONG c = 0; c < ncpu; c++) ext->perf_ring[s][c] = cur[c];
         }
-        ext->perf_ring_idx = 0U;
+        ext->perf_ring_idx = 1U; /* Slot zero is the baseline until the ring fills. */
         ext->perf_ring_fill = 1U;
         apply_epss_pct(ext, ceiling_pct);
         for (uint32_t d = 1U; d < 4U; d++) {
@@ -583,16 +662,10 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
 
     for (uint32_t d = 1U; d < 4U; d++) {
         if (ext->lut_count[d] == 0U) continue;
-        ULONG best = ext->best_non_turbo[d];
+        ULONG best = ext->best_requestable[d];
         ULONG max_idx = compute_domain_max_idx(ext, d, ceiling_pct);
 
         ULONG cur_khz = ext->lut_khz[d][ext->current_level[d]];
-#if PERF_VERBOSE_LOG
-        if (ext->epss_va[d]) {
-            ULONG lval = mmio_read32(ext->epss_va[d], EPSS_REG_DOMAIN_STATE) & 0xFFU;
-            ext->lmh_hw_khz[d] = lval * EPSS_XO_KHZ;
-        }
-#endif
 
         /* Mainline Linux frequency-invariant schedutil:
          *   effective_util = (cur_khz / max_khz) * raw_busy  =>  next_khz = cur_khz * raw_busy * 1.25.
@@ -627,6 +700,7 @@ static void update_schedutil_epss(PERF_EXT *ext, ULONG ceiling_pct) {
         }
         if (target_idx > max_idx) target_idx = max_idx;
 
+        observe_epss(ext, d, target_idx, eff_u);
         if (target_idx != ext->current_level[d]) {
             vote_epss_level(ext, d, target_idx);
         }
@@ -807,6 +881,7 @@ static NTSTATUS DisplayStateCb(const void *SettingGuid, PVOID Value, ULONG Value
             if (freq.QuadPart > 0 && now.QuadPart >= ext->standby_enter_qpc) {
                 ext->last_standby_ms = (ULONG)(((uint64_t)(now.QuadPart - ext->standby_enter_qpc) * 1000ULL) / (uint64_t)freq.QuadPart);
             }
+            __atomic_store_n(&ext->reset_window, 1, __ATOMIC_RELEASE);
             /* Restore EPSS respecting active mainline step_wise cooling state on wake */
             ULONG u_pct = ext->user_ceiling_pct ? ext->user_ceiling_pct : 100U;
             apply_epss_pct(ext, u_pct);
@@ -1025,6 +1100,12 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                     pa.QuadPart = (LONGLONG)SM8550_PA_GICD;
                     ext->gicd_va = MmMapIoSpace(pa, SM8550_SZ_GICD, MmNonCached);
                 }
+                __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->in_standby, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
+                ext->reset_window = 1;
+                for (size_t i = 0; i < sizeof(ext->report); i++) ((uint8_t *)&ext->report)[i] = 0;
+                ext->report.version = 1U;
                 discover_epss_luts(ext);
                 ext->user_ceiling_pct = 100U;
                 ext->thermal_zone = 0U;
@@ -1036,8 +1117,6 @@ static NTSTATUS PerfPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                         ext->wdt_armed = TRUE;
                     }
                 }
-                __atomic_store_n(&ext->stopping, 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
                 KeInitializeEvent(&ext->stop_ev, 0 /*NotificationEvent*/, FALSE);
                 KeInitializeEvent(&ext->wake_ev, 1 /*SynchronizationEvent*/, FALSE);
                 profile_start(ext);
@@ -1121,6 +1200,21 @@ static NTSTATUS PerfDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
                 o->current_freq_khz[d] = ext->lut_count[d] ? ext->lut_khz[d][ext->current_level[d]] : 0U;
             }
             info = sizeof(PERF_STATUS_OUT);
+        } else if (code == IOCTL_PERF_GET_EPSS) {
+            if (out_len < sizeof(EPSS_REPORT) || !Irp->AssociatedIrp.SystemBuffer) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->vote_lock);
+                if (epss_active(ext)) {
+                    EPSS_REPORT *dst = (EPSS_REPORT *)Irp->AssociatedIrp.SystemBuffer;
+                    dst->version = ext->report.version;
+                    for (ULONG i = 0; i < 3; i++) dst->cpu[i] = ext->report.cpu[i];
+                    info = sizeof(*dst);
+                } else {
+                    st = STATUS_DEVICE_NOT_READY;
+                }
+                KeReleaseSpinLock(&ext->vote_lock, irql);
+            }
         } else if (code == IOCTL_PERF_GET_SLEEP_STATS && out_len >= sizeof(PERF_SLEEP_OUT) && Irp->AssociatedIrp.SystemBuffer) {
             PERF_SLEEP_OUT *o = (PERF_SLEEP_OUT *)Irp->AssociatedIrp.SystemBuffer;
             fill_sleep_out(ext, o);
@@ -1186,6 +1280,7 @@ static NTSTATUS PerfAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Physic
     if (!NT_SUCCESS(st)) return st;
     PERF_EXT *ext = (PERF_EXT *)fdo->DeviceExtension;
     for (size_t i = 0; i < sizeof(*ext); i++) ((uint8_t *)ext)[i] = 0;
+    KeInitializeSpinLock(&ext->vote_lock);
     KeInitializeEvent(&ext->profile_lock, 1 /*SynchronizationEvent*/, TRUE);
     ext->pdo = PhysicalDeviceObject;
     ext->lower_dev = IoAttachDeviceToDeviceStack(fdo, PhysicalDeviceObject);
